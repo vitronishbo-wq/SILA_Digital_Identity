@@ -31,6 +31,7 @@ import {
   RefreshCw,
   QrCode,
   Fingerprint,
+  Activity,
 } from 'lucide-react';
 import {
   ValidationDossier,
@@ -55,6 +56,7 @@ import {
   SilaApiError,
   type IssueDigitalCredentialResponse,
 } from '../../../../lib/sila-api-client';
+import { B2bTrialsZone } from './B2bTrialsZone';
 
 interface ValidationsEmissionTabProps {
   dossiers: ValidationDossier[];
@@ -87,6 +89,7 @@ export const ValidationsEmissionTab: React.FC<ValidationsEmissionTabProps> = ({
     | '07_CUSTODIA'
     | '08_ENTREGA'
     | '09_AUDITORIA'
+    | '10_ENSAIOS_B2B'
   >('01_CONTEXTO');
 
   // Sessão do Operador Fabril / Engenheiro de Emissão
@@ -531,10 +534,18 @@ export const ValidationsEmissionTab: React.FC<ValidationsEmissionTabProps> = ({
               <QrCode className="w-3 h-3" />
               <span>EMITIR QR Ed25519</span>
             </button>
+
+            <button
+              onClick={() => setActiveZone('10_ENSAIOS_B2B')}
+              className="px-2.5 py-1 rounded bg-neutral-900 hover:bg-neutral-800 border border-emerald-500/40 text-emerald-300 font-black uppercase flex items-center gap-1 transition shadow-sm"
+            >
+              <Activity className="w-3 h-3" />
+              <span>ENSAIOS B2B</span>
+            </button>
           </div>
         </div>
 
-        {/* 9 ZONAS OPERACIONAIS */}
+        {/* 10 ZONAS OPERACIONAIS */}
         <div className="flex items-center gap-1 border-b border-neutral-800 pt-1 overflow-x-auto">
           {[
             { id: '01_CONTEXTO', label: '01. CONTEXTO & FILA', icon: Filter },
@@ -546,6 +557,7 @@ export const ValidationsEmissionTab: React.FC<ValidationsEmissionTabProps> = ({
             { id: '07_CUSTODIA', label: '07. CUSTÓDIA & MALOTE', icon: Truck },
             { id: '08_ENTREGA', label: '08. ENTREGA AO TITULAR', icon: UserCheck },
             { id: '09_AUDITORIA', label: '09. AUDITORIA SILA CHAIN', icon: Lock },
+            { id: '10_ENSAIOS_B2B', label: '10. ENSAIOS B2B & API', icon: Activity },
           ].map((tab) => {
             const Icon = tab.icon;
             const isActive = activeZone === tab.id;
@@ -949,6 +961,17 @@ export const ValidationsEmissionTab: React.FC<ValidationsEmissionTabProps> = ({
             ))}
           </div>
         </div>
+      )}
+
+      {/* =========================================================================
+          ZONA 10: ENSAIOS B2B & API (e-KYC & EVIDÊNCIA CONTRATUAL)
+         ========================================================================= */}
+      {activeZone === '10_ENSAIOS_B2B' && (
+        <B2bTrialsZone
+          tokenInMemory={apiBearerInput}
+          onTokenInMemoryChange={setApiBearerInput}
+          latestIssuedQrPayload={selectedDigitalCredential?.qrPayload ?? null}
+        />
       )}
 
       {/* =========================================================================
