@@ -47,12 +47,27 @@ import {
   INITIAL_BI_EMISSIONS,
   INITIAL_EMISSION_AUDIT_LOGS,
 } from '../../../../data/biEmissionData';
+import {
+  silaApiClient,
+  isApiConfigured,
+  hasApiAuthToken,
+  setApiAuthToken,
+  SilaApiError,
+  type IssueDigitalCredentialResponse,
+} from '../../../../lib/sila-api-client';
 
 interface ValidationsEmissionTabProps {
   dossiers: ValidationDossier[];
   activeDossierId: string;
   onSelectDossier: (dossierId: string) => void;
   onAddAuditEvent: (event: ValidationAuditEvent) => void;
+}
+
+function computeAgeYears(dateOfBirth: string): number {
+  const dobMs = Date.parse(dateOfBirth);
+  if (!Number.isFinite(dobMs)) return 30;
+  const ageMs = Date.now() - dobMs;
+  return Math.max(0, Math.floor(ageMs / (365.25 * 24 * 60 * 60 * 1000)));
 }
 
 export const ValidationsEmissionTab: React.FC<ValidationsEmissionTabProps> = ({
@@ -100,13 +115,20 @@ export const ValidationsEmissionTab: React.FC<ValidationsEmissionTabProps> = ({
 
   // Modais de Ação Canónica
   const [modalMode, setModalMode] = useState<
-    'NONE' | 'PERSONALIZATION' | 'SECURITY_CHECK' | 'PRODUCE' | 'QUALITY' | 'CUSTODY_DISPATCH' | 'DELIVERY'
+    'NONE' | 'PERSONALIZATION' | 'SECURITY_CHECK' | 'PRODUCE' | 'QUALITY' | 'CUSTODY_DISPATCH' | 'DELIVERY' | 'DIGITAL_CREDENTIAL'
   >('NONE');
 
   const [formOperatorPassword, setFormOperatorPassword] = useState('');
   const [formNotes, setFormNotes] = useState('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
+
+  // Integração API SILA (Credencial Digital Ed25519)
+  const [issuedCredentialsByEmission, setIssuedCredentialsByEmission] = useState<
+    Record<string, IssueDigitalCredentialResponse>
+  >({});
+  const [apiBearerInput, setApiBearerInput] = useState('');
+  const [digitalIssueStatus, setDigitalIssueStatus] = useState<string | null>(null);
 
   // 1. FILTRAGEM & ORDENAÇÃO
   const filteredAndSortedEmissions = useMemo(() => {
@@ -129,6 +151,8 @@ export const ValidationsEmissionTab: React.FC<ValidationsEmissionTabProps> = ({
   const selectedEmission = useMemo(() => {
     return emissions.find((e) => e.emissionId === selectedEmissionId) || emissions[0];
   }, [emissions, selectedEmissionId]);
+
+  const selectedDigitalCredential = issuedCredentialsByEmission[selectedEmission.emissionId];
 
   // HELPER: DISPATCH DE COMANDO CANÓNICO DE EMISSÃO (APPEND-ONLY)
   const executeCanonicalEmissionCommand = (
@@ -326,6 +350,56 @@ export const ValidationsEmissionTab: React.FC<ValidationsEmissionTabProps> = ({
     );
   };
 
+  const handleIssueDigitalCredentialApi = async () => {
+    setErrorMessage(null);
+    setDigitalIssueStatus(null);
+    if (apiBearerInput.trim()) {
+      setApiAuthToken(apiBearerInput.trim());
+    }
+    if (!isApiConfigured()) {
+      setErrorMessage('VITE_API_BASE_URL não configurado no ambiente do cliente.');
+      return;
+    }
+    if (!hasApiAuthToken()) {
+      setErrorMessage('Introduza o token Firebase Bearer (mantido apenas em memória) para emitir credencial Ed25519.');
+      return;
+    }
+
+    setIsProcessing(true);
+    try {
+      const citizenUid = selectedEmission.personalizationData.documentNumber;
+      const subjectAgeYears = computeAgeYears(selectedEmission.personalizationData.dateOfBirth);
+      const idempotencyKey = `MOD11-CRED-${selectedEmission.emissionId}`;
+      const res = await silaApiClient.issueDigitalCredential({
+        idempotencyKey,
+        citizenUid,
+        subjectAgeYears,
+        purpose: 'EMISSAO_CREDENCIAL_DIGITAL_MODULO_11',
+        fullAttributes: {
+          emissionId: selectedEmission.emissionId,
+          dossierId: selectedEmission.dossierId,
+          fullName: selectedEmission.personalizationData.fullName,
+          documentNumber: selectedEmission.personalizationData.documentNumber,
+          dateOfBirth: selectedEmission.personalizationData.dateOfBirth,
+        },
+      });
+      setIssuedCredentialsByEmission((prev) => ({
+        ...prev,
+        [selectedEmission.emissionId]: res,
+      }));
+      setDigitalIssueStatus(
+        `Credencial Ed25519 emitida (${res.credential.id} • keyId=${res.credential.keyId})`
+      );
+      setModalMode('NONE');
+      setActiveZone('04_SEGURANCA');
+    } catch (err) {
+      const msg = err instanceof SilaApiError ? `${err.code}: ${err.message}` : 'Erro ao emitir credencial Ed25519.';
+      setErrorMessage(msg);
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
   return (
     <div className="space-y-2 font-mono text-[9px]">
       {/* =========================================================================
@@ -446,6 +520,17 @@ export const ValidationsEmissionTab: React.FC<ValidationsEmissionTabProps> = ({
                 <span>ENTREGAR AO CIDADÃO</span>
               </button>
             )}
+
+            <button
+              onClick={() => {
+                setErrorMessage(null);
+                setModalMode('DIGITAL_CREDENTIAL');
+              }}
+              className="px-2.5 py-1 rounded bg-neutral-900 hover:bg-neutral-800 border border-cyan-500/40 text-cyan-300 font-black uppercase flex items-center gap-1 transition shadow-sm"
+            >
+              <QrCode className="w-3 h-3" />
+              <span>EMITIR QR Ed25519</span>
+            </button>
           </div>
         </div>
 
@@ -673,6 +758,41 @@ export const ValidationsEmissionTab: React.FC<ValidationsEmissionTabProps> = ({
               <div>CHIP UID: <strong className="text-white">{selectedEmission.securityFeatures.chipUid}</strong></div>
               <div>KINEGRAM SERIAL: <strong className="text-white">{selectedEmission.securityFeatures.kinegramSerial}</strong></div>
             </div>
+
+            {digitalIssueStatus && (
+              <div className="p-2 rounded bg-emerald-950/40 border border-emerald-500/30 text-emerald-300 text-[7.5px]">
+                {digitalIssueStatus}
+              </div>
+            )}
+
+            {selectedDigitalCredential && (
+              <div className="p-2.5 rounded bg-neutral-900 border border-cyan-500/30 space-y-1.5 text-[7.5px]">
+                <div className="flex items-center justify-between">
+                  <span className="text-cyan-400 font-bold">
+                    CREDENCIAL DIGITAL Ed25519 • keyId: {selectedDigitalCredential.credential.keyId}
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-bold">
+                    CRYPTOGRAPHICALLY_VALID (ISSUED)
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-2 text-neutral-300">
+                  <div>CREDENCIAL ID: <strong className="text-white">{selectedDigitalCredential.credential.id}</strong></div>
+                  <div>
+                    VALIDADE:{' '}
+                    <strong className="text-amber-300">
+                      {selectedDigitalCredential.credential.isLifetime
+                        ? 'VITALÍCIO (Lei n.º 4/09 e 3/21)'
+                        : selectedDigitalCredential.credential.expiresAt
+                        ? new Date(selectedDigitalCredential.credential.expiresAt).toLocaleDateString('pt-AO')
+                        : 'N/D'}
+                    </strong>
+                  </div>
+                  <div className="col-span-2 truncate text-neutral-400">
+                    QR PAYLOAD (Ed25519): {JSON.stringify(selectedDigitalCredential.qrPayload)}
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -863,6 +983,48 @@ export const ValidationsEmissionTab: React.FC<ValidationsEmissionTabProps> = ({
             <div className="flex justify-end gap-2 pt-2 border-t border-neutral-800">
               <button onClick={() => setModalMode('NONE')} className="px-3 py-1.5 rounded bg-neutral-800 text-neutral-300">CANCELAR</button>
               <button onClick={handleRegisterDelivery} className="px-3 py-1.5 rounded bg-emerald-600 text-neutral-950 font-black">CONFIRMAR ENTREGA</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {modalMode === 'DIGITAL_CREDENTIAL' && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-[#0d1017] border border-neutral-700 rounded-xl max-w-md w-full p-4 space-y-3 font-mono text-[9px]">
+            <div className="flex items-center justify-between border-b border-neutral-800 pb-2">
+              <span className="text-cyan-400 font-bold flex items-center gap-1.5">
+                <QrCode className="w-4 h-4" /> EMISSÃO DE CREDENCIAL DIGITAL Ed25519 (API)
+              </span>
+              <button onClick={() => setModalMode('NONE')} className="text-neutral-500 hover:text-white">✕</button>
+            </div>
+            {errorMessage && <div className="p-2 rounded bg-rose-950/50 border border-rose-500 text-rose-300 text-[8px]">{errorMessage}</div>}
+            <div className="text-neutral-300">
+              Titular: <strong className="text-white">{selectedEmission.personalizationData.fullName}</strong> ({selectedEmission.personalizationData.documentNumber})
+            </div>
+            {!hasApiAuthToken() && (
+              <div>
+                <label className="text-neutral-400 block mb-1 flex items-center gap-1">
+                  <KeyRound className="w-3 h-3 text-cyan-400" />
+                  <span>TOKEN FIREBASE BEARER (APENAS MEMÓRIA):</span>
+                </label>
+                <input
+                  type="password"
+                  value={apiBearerInput}
+                  onChange={(e) => setApiBearerInput(e.target.value)}
+                  placeholder="Bearer ID token do operador..."
+                  className="w-full bg-neutral-900 border border-neutral-800 rounded p-1.5 text-white font-mono"
+                />
+              </div>
+            )}
+            <div className="flex justify-end gap-2 pt-2 border-t border-neutral-800">
+              <button onClick={() => setModalMode('NONE')} className="px-3 py-1.5 rounded bg-neutral-800 text-neutral-300">CANCELAR</button>
+              <button
+                onClick={() => void handleIssueDigitalCredentialApi()}
+                disabled={isProcessing}
+                className="px-3 py-1.5 rounded bg-cyan-600 text-neutral-950 font-black disabled:opacity-60"
+              >
+                {isProcessing ? 'A EMITIR...' : 'EMITIR CREDENCIAL Ed25519'}
+              </button>
             </div>
           </div>
         </div>

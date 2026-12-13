@@ -1,0 +1,1458 @@
+import {
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  randomUUID,
+} from 'node:crypto';
+import type { Server } from 'node:http';
+import express, {
+  type NextFunction,
+  type Request,
+  type Response,
+} from 'express';
+import type { Firestore } from 'firebase-admin/firestore';
+import {
+  issueCertificate,
+  verifyCertificateOffline,
+  type CertificateQrPayload,
+  type InstitutionalCalendarPort,
+  type InstitutionalCalendarSnapshot,
+} from '../core/application/certificate-issuer';
+import { CitizenIdentityService } from '../core/application/citizen-identity-service';
+import { CivilRegistryService } from '../core/application/civil-registry-service';
+import {
+  issueDigitalIdCredential,
+  verifyDigitalIdCredentialOffline,
+  type DigitalIdQrPayload,
+  type DigitalIdRevocationStatus,
+} from '../core/application/identity-credential-issuer';
+import type {
+  AccessSubject,
+  InstitutionalRole,
+  OrganizationalScope,
+  Permission,
+  ResourceScope,
+} from '../core/domain/access-control';
+import type {
+  CredentialInvalidationReason,
+  IdentityValidityPolicy,
+  ProjectedIdentityState,
+  RevocationReason,
+} from '../core/domain/citizen-identity';
+import {
+  CivilDomainError,
+  type AnnotationKind,
+  type CertificateIssuanceRecord,
+  type CivilActType,
+  type FiliationKind,
+} from '../core/domain/civil-registry';
+import { IdentityDomainError } from '../core/domain/citizen-identity';
+import type {
+  BlindIdentifierNamespace,
+  DomainEvent,
+  EventOutboxPort,
+  LoALevel,
+} from '../core/domain/identity';
+import { FirebaseRs256TokenVerifier } from '../infrastructure/auth/firebase-token-verifier';
+import { CivilCryptoAdapter } from '../infrastructure/crypto/civil-crypto-adapter';
+import {
+  createAccessGuard,
+  type GuardedRequest,
+  type SubjectDirectoryPort,
+} from '../infrastructure/http/access-guard';
+import { getAdminFirestore } from '../infrastructure/persistence/firebase-admin';
+import { FirestoreCivilRepository } from '../infrastructure/persistence/firestore-civil-repository';
+import {
+  FirestoreDigitalIdCredentialRepository,
+  FirestoreIdentityRepository,
+} from '../infrastructure/persistence/firestore-identity-repository';
+import { OutboxEventRelay } from '../infrastructure/persistence/outbox-event-relay';
+
+const DEFAULT_PORT = 3000;
+const DEFAULT_MAX_BODY_LIMIT = '128kb';
+const DEFAULT_OUTBOX_INTERVAL_MS = 30_000;
+const MIN_OUTBOX_INTERVAL_MS = 5_000;
+const MAX_STRING_LEN = 512;
+const MAX_ARRAY_LEN = 20;
+
+const VALID_ROLES: ReadonlySet<InstitutionalRole> = new Set<InstitutionalRole>([
+  'SERVICE_AGENT',
+  'IDENTITY_ANALYST',
+  'BIOMETRIC_OPERATOR',
+  'SUPERVISOR',
+  'ISSUANCE_OPERATOR',
+  'AUDITOR',
+  'REPORTING_OFFICER',
+  'SYSTEM_ADMIN',
+  'GOVERNANCE_ADMIN',
+]);
+
+const VALID_ORGANIZATIONS: ReadonlySet<OrganizationalScope> = new Set<OrganizationalScope>([
+  'MJDH_CENTRAL',
+  'DNIC_LUANDA',
+  'POSTO_ATENDIMENTO_LUANDA',
+  'POSTO_ATENDIMENTO_BENGUELA',
+  'POSTO_ATENDIMENTO_HUAMBO',
+  'POSTO_ATENDIMENTO_CABINDA',
+  'BALCAO_DIGITAL_NACIONAL',
+]);
+
+const DEFAULT_IDENTITY_POLICY: IdentityValidityPolicy = {
+  policyVersion: 'LEI_4_09_ALT_3_21_V1',
+  legalBasis: 'Lei n.º 4/09 (alterada pela Lei n.º 3/21), arts. 18.º e 21.º',
+  effectiveFrom: '2021-01-01T00:00:00.000Z',
+  effectiveUntil: null,
+  approvalStatus: 'IN_FORCE',
+  renewalWindowMonthsBeforeExpiry: 6,
+  ageBrackets: [
+    {
+      bracketId: 'UNDER_20_FIVE_YEARS',
+      minAgeYearsInclusive: 0,
+      maxAgeYearsExclusive: 20,
+      validityYears: 5,
+      lifetimeDocumentValidity: false,
+    },
+    {
+      bracketId: 'ADULT_20_TO_54_TEN_YEARS',
+      minAgeYearsInclusive: 20,
+      maxAgeYearsExclusive: 55,
+      validityYears: 10,
+      lifetimeDocumentValidity: false,
+    },
+    {
+      bracketId: 'SENIOR_55_PLUS_LIFETIME',
+      minAgeYearsInclusive: 55,
+      maxAgeYearsExclusive: null,
+      validityYears: null,
+      lifetimeDocumentValidity: true,
+    },
+  ],
+  pending2026Regime: {
+    regimeCode: 'LEI_IDENTIFICACAO_CIVIL_CRIMINAL_2026_11',
+    approvalStatus: 'PENDING_PUBLICATION',
+    officialGazetteRef: null,
+    effectiveFrom: null,
+    allowExpiredBiExceptions: false,
+    allowFeeExemptions: false,
+  },
+};
+
+class ApiRequestError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function readRequiredString(
+  obj: Record<string, unknown>,
+  field: string,
+  maxLen = MAX_STRING_LEN
+): string {
+  const val = obj[field];
+  if (typeof val !== 'string') {
+    throw new ApiRequestError(400, 'INVALID_SCHEMA', `Campo '${field}' inválido.`);
+  }
+  const trimmed = val.trim();
+  if (!trimmed || trimmed.length > maxLen) {
+    throw new ApiRequestError(400, 'INVALID_SCHEMA', `Campo '${field}' inválido.`);
+  }
+  return trimmed;
+}
+
+function readOptionalString(
+  obj: Record<string, unknown>,
+  field: string,
+  maxLen = MAX_STRING_LEN
+): string | undefined {
+  const val = obj[field];
+  if (val === undefined) return undefined;
+  if (typeof val !== 'string') {
+    throw new ApiRequestError(400, 'INVALID_SCHEMA', `Campo '${field}' inválido.`);
+  }
+  const trimmed = val.trim();
+  if (!trimmed || trimmed.length > maxLen) {
+    throw new ApiRequestError(400, 'INVALID_SCHEMA', `Campo '${field}' inválido.`);
+  }
+  return trimmed;
+}
+
+function readOptionalBoolean(obj: Record<string, unknown>, field: string): boolean | undefined {
+  const val = obj[field];
+  if (val === undefined) return undefined;
+  if (typeof val !== 'boolean') {
+    throw new ApiRequestError(400, 'INVALID_SCHEMA', `Campo '${field}' deve ser booleano.`);
+  }
+  return val;
+}
+
+function readRequiredNonNegInt(obj: Record<string, unknown>, field: string): number {
+  const val = obj[field];
+  if (typeof val !== 'number' || !Number.isInteger(val) || val < 0) {
+    throw new ApiRequestError(400, 'INVALID_SCHEMA', `Campo '${field}' deve ser inteiro >= 0.`);
+  }
+  return val;
+}
+
+function readRequiredNumber(obj: Record<string, unknown>, field: string): number {
+  const val = obj[field];
+  if (typeof val !== 'number' || !Number.isFinite(val)) {
+    throw new ApiRequestError(400, 'INVALID_SCHEMA', `Campo '${field}' deve ser numérico.`);
+  }
+  return val;
+}
+
+function readOptionalNumber(obj: Record<string, unknown>, field: string): number | undefined {
+  const val = obj[field];
+  if (val === undefined) return undefined;
+  if (typeof val !== 'number' || !Number.isFinite(val)) {
+    throw new ApiRequestError(400, 'INVALID_SCHEMA', `Campo '${field}' deve ser numérico.`);
+  }
+  return val;
+}
+
+function readLoALevel(obj: Record<string, unknown>, field: string): LoALevel {
+  const val = obj[field];
+  if (val !== 1 && val !== 2 && val !== 3) {
+    throw new ApiRequestError(400, 'INVALID_SCHEMA', `Campo '${field}' deve ser LoALevel (1|2|3).`);
+  }
+  return val;
+}
+
+function readPlainObjectField(
+  obj: Record<string, unknown>,
+  field: string
+): Record<string, unknown> {
+  const val = obj[field];
+  if (!isPlainObject(val)) {
+    throw new ApiRequestError(400, 'INVALID_SCHEMA', `Campo '${field}' deve ser objeto.`);
+  }
+  return val;
+}
+
+function readIdentifiers(
+  obj: Record<string, unknown>,
+  field = 'identifiers'
+): Array<{ namespace: BlindIdentifierNamespace; value: string }> {
+  const raw = obj[field];
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw) || raw.length > MAX_ARRAY_LEN) {
+    throw new ApiRequestError(400, 'INVALID_SCHEMA', `Campo '${field}' inválido.`);
+  }
+  return raw.map((item) => {
+    if (!isPlainObject(item)) {
+      throw new ApiRequestError(400, 'INVALID_SCHEMA', 'Identificador inválido.');
+    }
+    const ns = item.namespace;
+    if (ns !== 'BI' && ns !== 'NIF' && ns !== 'PASSPORT') {
+      throw new ApiRequestError(400, 'INVALID_SCHEMA', 'Namespace de identificador inválido.');
+    }
+    return {
+      namespace: ns,
+      value: readRequiredString(item, 'value', 128),
+    };
+  });
+}
+
+function resolveAllowedOrigins(): ReadonlySet<string> {
+  const raw = [
+    process.env.ALLOWED_ORIGINS,
+    process.env.CORS_ALLOWED_ORIGINS,
+    process.env.VITE_APP_URL,
+  ]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .join(',');
+
+  const origins = new Set<string>();
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim().replace(/\/+$/, '');
+    if (!trimmed || trimmed === '*') continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        origins.add(parsed.origin);
+      }
+    } catch {
+      // Ignore malformed origin values cleanly
+    }
+  }
+  return origins;
+}
+
+function resolveSigningKeys(): {
+  readonly signingKeyId: string;
+  readonly publicKeyPem: string;
+  readonly trustedKeysById: Readonly<Record<string, string>>;
+} {
+  const signingKeyId = process.env.SIGNING_KEY_ID?.trim() || 'sila-ed25519-k1';
+  let publicKeyPem = process.env.SIGNING_PUBLIC_KEY_PEM?.trim().replace(/\\n/g, '\n') ?? '';
+
+  if (!publicKeyPem) {
+    const privPem = process.env.SIGNING_PRIVATE_KEY_PEM?.trim().replace(/\\n/g, '\n');
+    if (privPem) {
+      const privKey = createPrivateKey({ key: privPem, format: 'pem' });
+      if (privKey.asymmetricKeyType !== 'ed25519') {
+        throw new ApiRequestError(503, 'CRYPTO_CONFIG_ERROR', 'Chave de assinatura inválida.');
+      }
+      publicKeyPem = createPublicKey(privKey)
+        .export({ type: 'spki', format: 'pem' })
+        .toString();
+    }
+  }
+
+  const trusted: Record<string, string> = {};
+  const trustedJson = process.env.TRUSTED_PUBLIC_KEYS_JSON?.trim();
+  if (trustedJson) {
+    try {
+      const parsed = JSON.parse(trustedJson) as unknown;
+      if (isPlainObject(parsed)) {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === 'string' && v.trim()) {
+            trusted[k] = v.trim().replace(/\\n/g, '\n');
+          }
+        }
+      }
+    } catch {
+      throw new ApiRequestError(503, 'CRYPTO_CONFIG_ERROR', 'Configuração de chaves públicas inválida.');
+    }
+  }
+
+  if (publicKeyPem) {
+    trusted[signingKeyId] = publicKeyPem;
+  }
+
+  if (!trusted[signingKeyId] || Object.keys(trusted).length === 0) {
+    throw new ApiRequestError(503, 'CRYPTO_CONFIG_ERROR', 'Chave pública Ed25519 não configurada.');
+  }
+
+  return {
+    signingKeyId,
+    publicKeyPem: trusted[signingKeyId],
+    trustedKeysById: trusted,
+  };
+}
+
+function parseSubjectDoc(uid: string, data: FirebaseFirestore.DocumentData): AccessSubject | null {
+  const role = data.role as InstitutionalRole;
+  const organization = data.organization as OrganizationalScope;
+  const territoriesRaw = data.territories;
+  const mfaVerified = data.mfaVerified;
+  const active = data.active;
+
+  if (!VALID_ROLES.has(role) || !VALID_ORGANIZATIONS.has(organization)) {
+    return null;
+  }
+  if (!Array.isArray(territoriesRaw)) return null;
+  const territories = territoriesRaw
+    .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+    .map((t) => t.trim());
+  if (territories.length === 0) return null;
+  if (typeof mfaVerified !== 'boolean' || typeof active !== 'boolean') return null;
+
+  return {
+    uid,
+    role,
+    organization,
+    territories,
+    mfaVerified,
+    active,
+  };
+}
+
+class FirestoreSubjectDirectory implements SubjectDirectoryPort {
+  constructor(private readonly db: Firestore) {}
+
+  async findSubjectByUid(uid: string): Promise<AccessSubject | null> {
+    const cleanUid = uid.trim();
+    if (!cleanUid || cleanUid.length > 128) return null;
+
+    const collections = ['access_subjects', 'system_users', 'operators'];
+    for (const col of collections) {
+      const snap = await this.db.collection(col).doc(cleanUid).get();
+      if (snap.exists) {
+        const data = snap.data();
+        if (!data) return null;
+        return parseSubjectDoc(cleanUid, data);
+      }
+    }
+    return null;
+  }
+}
+
+class FirestoreEventOutbox implements EventOutboxPort {
+  constructor(private readonly db: Firestore) {}
+
+  async enqueue(event: DomainEvent): Promise<void> {
+    await this.db
+      .collection('outbox_events')
+      .doc(event.id)
+      .create({
+        ...event,
+        relayStatus: 'PENDING',
+        attempts: 0,
+        createdAt: event.occurredAt,
+        updatedAt: event.occurredAt,
+      });
+  }
+
+  async claimPending(limit: number): Promise<readonly DomainEvent[]> {
+    const snap = await this.db
+      .collection('outbox_events')
+      .where('status', '==', 'pending')
+      .limit(limit)
+      .get();
+    return snap.docs.map((d) => d.data() as DomainEvent);
+  }
+
+  async markDispatched(eventId: string, dispatchedAt: string): Promise<void> {
+    await this.db.collection('outbox_events').doc(eventId).update({
+      status: 'dispatched',
+      relayStatus: 'PROCESSED',
+      processedAt: dispatchedAt,
+      updatedAt: dispatchedAt,
+    });
+  }
+
+  async markFailed(eventId: string, reason: string): Promise<void> {
+    await this.db.collection('outbox_events').doc(eventId).update({
+      status: 'failed',
+      relayStatus: 'DEAD_LETTER',
+      lastErrorCode: reason.slice(0, 128),
+      updatedAt: new Date().toISOString(),
+    });
+  }
+}
+
+class FirestoreInstitutionalCalendar implements InstitutionalCalendarPort {
+  constructor(private readonly db: Firestore) {}
+
+  async getCalendarForDate(params: {
+    readonly approvalDateLuanda: string;
+    readonly jurisdiction?: string;
+  }): Promise<InstitutionalCalendarSnapshot | null> {
+    const jurisdiction = params.jurisdiction?.trim() || 'AO-NATIONAL';
+    const year = params.approvalDateLuanda.slice(0, 4);
+
+    const candidateIds = [
+      `${jurisdiction}:${year}`,
+      `AO-NATIONAL:${year}`,
+      jurisdiction,
+      'AO-NATIONAL',
+    ];
+
+    for (const docId of candidateIds) {
+      const snap = await this.db.collection('institutional_calendars').doc(docId).get();
+      if (!snap.exists) continue;
+      const data = snap.data();
+      if (!data) continue;
+      if (
+        typeof data.calendarVersion === 'string' &&
+        data.timezone === 'Africa/Luanda' &&
+        typeof data.coverageStartDate === 'string' &&
+        typeof data.coverageEndDate === 'string' &&
+        Array.isArray(data.nationalHolidays)
+      ) {
+        return {
+          calendarVersion: data.calendarVersion,
+          timezone: 'Africa/Luanda',
+          coverageStartDate: data.coverageStartDate,
+          coverageEndDate: data.coverageEndDate,
+          nationalHolidays: data.nationalHolidays.filter((x: unknown): x is string => typeof x === 'string'),
+          ...(Array.isArray(data.localHolidays)
+            ? {
+                localHolidays: data.localHolidays.filter(
+                  (x: unknown): x is string => typeof x === 'string'
+                ),
+              }
+            : {}),
+        };
+      }
+    }
+
+    const envCalendarRaw = process.env.INSTITUTIONAL_CALENDAR_JSON?.trim();
+    if (envCalendarRaw) {
+      try {
+        const parsed = JSON.parse(envCalendarRaw) as unknown;
+        if (
+          isPlainObject(parsed) &&
+          typeof parsed.calendarVersion === 'string' &&
+          parsed.timezone === 'Africa/Luanda' &&
+          typeof parsed.coverageStartDate === 'string' &&
+          typeof parsed.coverageEndDate === 'string' &&
+          Array.isArray(parsed.nationalHolidays)
+        ) {
+          return {
+            calendarVersion: parsed.calendarVersion,
+            timezone: 'Africa/Luanda',
+            coverageStartDate: parsed.coverageStartDate,
+            coverageEndDate: parsed.coverageEndDate,
+            nationalHolidays: parsed.nationalHolidays.filter(
+              (x: unknown): x is string => typeof x === 'string'
+            ),
+            ...(Array.isArray(parsed.localHolidays)
+              ? {
+                  localHolidays: parsed.localHolidays.filter(
+                    (x: unknown): x is string => typeof x === 'string'
+                  ),
+                }
+              : {}),
+          };
+        }
+      } catch {
+        return null;
+      }
+    }
+
+    return null;
+  }
+}
+
+interface ApiContainer {
+  readonly db: Firestore;
+  readonly crypto: CivilCryptoAdapter;
+  readonly civilRepo: FirestoreCivilRepository;
+  readonly identityRepo: FirestoreIdentityRepository;
+  readonly credentialRepo: FirestoreDigitalIdCredentialRepository;
+  readonly calendarPort: InstitutionalCalendarPort;
+  readonly outbox: EventOutboxPort;
+  readonly accessGuard: ReturnType<typeof createAccessGuard>;
+  readonly civilService: CivilRegistryService;
+  readonly identityService: CitizenIdentityService;
+  readonly outboxRelay: OutboxEventRelay;
+  readonly signingKeyId: string;
+  readonly trustedKeysById: Readonly<Record<string, string>>;
+}
+
+let cachedContainer: ApiContainer | null = null;
+
+function getApiContainer(): ApiContainer {
+  if (cachedContainer) return cachedContainer;
+
+  const db = getAdminFirestore();
+  const keys = resolveSigningKeys();
+  const crypto = new CivilCryptoAdapter();
+  const civilRepo = new FirestoreCivilRepository(db);
+  const identityRepo = new FirestoreIdentityRepository(db);
+  const credentialRepo = new FirestoreDigitalIdCredentialRepository(db);
+  const calendarPort = new FirestoreInstitutionalCalendar(db);
+  const outbox = new FirestoreEventOutbox(db);
+  const subjectDirectory = new FirestoreSubjectDirectory(db);
+  const tokenVerifier = new FirebaseRs256TokenVerifier();
+  const accessGuard = createAccessGuard({
+    tokenVerifier,
+    subjectDirectory,
+    outbox,
+  });
+
+  const civilService = new CivilRegistryService({
+    repository: civilRepo,
+    crypto,
+    publicKeyPem: keys.publicKeyPem,
+  });
+
+  const identityService = new CitizenIdentityService({
+    identityRepository: identityRepo,
+    civilActRepository: civilRepo,
+    crypto,
+    trustedKeysById: keys.trustedKeysById,
+    policy: DEFAULT_IDENTITY_POLICY,
+  });
+
+  const outboxRelay = new OutboxEventRelay({
+    db,
+    identityService,
+    crypto,
+    signingKeyId: keys.signingKeyId,
+  });
+
+  cachedContainer = {
+    db,
+    crypto,
+    civilRepo,
+    identityRepo,
+    credentialRepo,
+    calendarPort,
+    outbox,
+    accessGuard,
+    civilService,
+    identityService,
+    outboxRelay,
+    signingKeyId: keys.signingKeyId,
+    trustedKeysById: keys.trustedKeysById,
+  };
+
+  return cachedContainer;
+}
+
+let relayInFlight = false;
+
+function triggerOutboxRelaySweep(): void {
+  if (relayInFlight) return;
+  relayInFlight = true;
+  Promise.resolve()
+    .then(async () => {
+      const container = getApiContainer();
+      await container.outboxRelay.processPendingCivilDeathEvents(20);
+    })
+    .catch(() => {
+      // At-least-once relay failure is persisted per event in Firestore; never crash API process or log secrets/PII.
+    })
+    .finally(() => {
+      relayInFlight = false;
+    });
+}
+
+function runGuarded(
+  req: GuardedRequest,
+  res: Response,
+  spec: {
+    readonly resource: ResourceScope;
+    readonly permission: Permission;
+    readonly purpose: string;
+    readonly targetTerritory?: string;
+  }
+): Promise<void> {
+  const container = getApiContainer();
+  const middleware = container.accessGuard({
+    resource: spec.resource,
+    permission: spec.permission,
+    purpose: spec.purpose,
+    resolveTerritory: () => spec.targetTerritory,
+  });
+
+  return new Promise((resolve, reject) => {
+    let nextCalled = false;
+    middleware(req, res, (err?: unknown) => {
+      nextCalled = true;
+      if (err) {
+        reject(err);
+      } else {
+        resolve();
+      }
+    });
+    res.once('finish', () => {
+      if (!nextCalled) resolve();
+    });
+  });
+}
+
+function mapDomainErrorStatus(code: string): number {
+  if (code.startsWith('DENY_')) return 403;
+  if (
+    code === 'OPTIMISTIC_CONCURRENCY_CONFLICT' ||
+    code === 'CHAIN_CONTINUITY_CONFLICT' ||
+    code === 'IDEMPOTENCY_CONFLICT' ||
+    code === 'APPEND_ONLY_OVERWRITE_FORBIDDEN' ||
+    code === 'IDENTITY_ALREADY_EXISTS' ||
+    code === 'NUI_ALREADY_BOUND' ||
+    code === 'BIRTH_ALREADY_REGISTERED' ||
+    code === 'MARRIAGE_ACTIVE_BOND_EXISTS'
+  ) {
+    return 409;
+  }
+  if (
+    code === 'CIVIL_SUBJECT_NOT_FOUND' ||
+    code === 'IDENTITY_NOT_FOUND' ||
+    code === 'CERTIFICATE_NOT_FOUND' ||
+    code === 'CIVIL_LEDGER_EMPTY' ||
+    code === 'CIVIL_LEDGER_MISSING'
+  ) {
+    return 404;
+  }
+  if (
+    code === 'CRYPTO_CONFIG_ERROR' ||
+    code === 'UNKNOWN_SIGNING_KEY_ID' ||
+    code === 'ATOMIC_OUTBOX_UNSUPPORTED' ||
+    code === 'ATOMIC_COMMIT_UNSUPPORTED'
+  ) {
+    return 503;
+  }
+  return 422;
+}
+
+function sendSanitizedError(res: Response, err: unknown): void {
+  if (res.headersSent) return;
+
+  if (err instanceof ApiRequestError) {
+    res.status(err.status).json({ error: 'REQUEST_ERROR', code: err.code });
+    return;
+  }
+
+  if (err instanceof CivilDomainError || err instanceof IdentityDomainError) {
+    res.status(mapDomainErrorStatus(err.code)).json({
+      error: 'DOMAIN_REJECTED',
+      code: err.code,
+    });
+    return;
+  }
+
+  if (err && typeof err === 'object' && 'type' in err) {
+    const bodyParserType = String((err as { type?: unknown }).type);
+    if (bodyParserType === 'entity.too.large') {
+      res.status(413).json({ error: 'PAYLOAD_TOO_LARGE', code: 'PAYLOAD_TOO_LARGE' });
+      return;
+    }
+    if (bodyParserType === 'entity.parse.failed') {
+      res.status(400).json({ error: 'BAD_REQUEST', code: 'INVALID_JSON' });
+      return;
+    }
+  }
+
+  res.status(500).json({ error: 'INTERNAL_ERROR', code: 'INTERNAL_SERVER_ERROR' });
+}
+
+function requireJsonPost(req: Request, res: Response, next: NextFunction): void {
+  if (req.method !== 'POST') {
+    next();
+    return;
+  }
+  if (!req.is('application/json')) {
+    res.status(415).json({ error: 'UNSUPPORTED_MEDIA_TYPE', code: 'REQUIRE_APPLICATION_JSON' });
+    return;
+  }
+  if (!isPlainObject(req.body)) {
+    res.status(400).json({ error: 'BAD_REQUEST', code: 'JSON_OBJECT_REQUIRED' });
+    return;
+  }
+  next();
+}
+
+export function createApiApp() {
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+
+  // Strict security headers on all API responses
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
+
+  // Strict environment-configured CORS (zero wildcard on authenticated endpoints)
+  app.use((req, res, next) => {
+    const originHeader = req.headers.origin;
+    if (originHeader) {
+      const allowedOrigins = resolveAllowedOrigins();
+      if (!allowedOrigins.has(originHeader)) {
+        res.status(403).json({ error: 'FORBIDDEN', code: 'CORS_ORIGIN_DENIED' });
+        return;
+      }
+      res.setHeader('Access-Control-Allow-Origin', originHeader);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+      res.setHeader('Access-Control-Max-Age', '600');
+    }
+
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+
+    next();
+  });
+
+  app.use(express.json({ limit: DEFAULT_MAX_BODY_LIMIT, strict: true }));
+
+  // Public process liveness endpoint (explicitly NOT Firestore readiness)
+  app.get('/api/health', (_req, res) => {
+    res.status(200).json({
+      status: 'ok',
+      service: 'sila-api',
+      uptimeSec: Math.floor(process.uptime()),
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  // Strict Content-Type & plain-object validation for all authenticated POST routes
+  app.use('/api', requireJsonPost);
+
+  // 1. POST /api/civil/acts
+  app.post('/api/civil/acts', async (req: GuardedRequest, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const actType = readRequiredString(body, 'actType', 32) as CivilActType;
+      const purpose = readRequiredString(body, 'purpose', 256);
+      const targetTerritory = readOptionalString(body, 'targetTerritory', 128);
+
+      let permission: Permission;
+      if (actType === 'BIRTH' || actType === 'MARRIAGE') {
+        permission = 'CREATE';
+      } else if (actType === 'FILIATION' || actType === 'ANNOTATION') {
+        permission = 'UPDATE';
+      } else if (actType === 'DEATH') {
+        permission = 'APPROVE';
+      } else {
+        throw new ApiRequestError(400, 'INVALID_ACT_TYPE', 'actType civil inválido.');
+      }
+
+      await runGuarded(req, res, {
+        resource: 'CITIZEN',
+        permission,
+        purpose,
+        targetTerritory,
+      });
+      if (res.headersSent || !req.accessContext) return;
+
+      const container = getApiContainer();
+      const auth = {
+        subject: req.accessContext.subject,
+        session: req.accessContext.session,
+        purpose,
+        targetTerritory,
+      };
+
+      const actId = readOptionalString(body, 'actId', 128) ?? `ACT-${randomUUID()}`;
+      const factDate = readRequiredString(body, 'factDate', 64);
+      const recordedAt = readOptionalString(body, 'recordedAt', 64);
+      const isExempt = readOptionalBoolean(body, 'isExempt');
+      const piiPayload = readPlainObjectField(body, 'piiPayload');
+      const identifiers = readIdentifiers(body);
+      const expectedSequence = readRequiredNonNegInt(body, 'expectedSequence');
+
+      let result;
+      switch (actType) {
+        case 'BIRTH':
+          result = await container.civilService.registerBirth({
+            actId,
+            subjectUid: readRequiredString(body, 'subjectUid', 128),
+            factDate,
+            recordedAt,
+            approvalDate: readOptionalString(body, 'approvalDate', 64),
+            isExempt,
+            piiPayload,
+            identifiers,
+            expectedSequence,
+            auth,
+          });
+          break;
+        case 'FILIATION': {
+          const filiationKind = readRequiredString(body, 'filiationKind', 32) as FiliationKind;
+          if (!['MATERNAL', 'PATERNAL', 'ADOPTIVE', 'RECOGNITION'].includes(filiationKind)) {
+            throw new ApiRequestError(400, 'INVALID_SCHEMA', 'filiationKind inválido.');
+          }
+          result = await container.civilService.recordFiliation({
+            actId,
+            subjectUid: readRequiredString(body, 'subjectUid', 128),
+            parentUid: readRequiredString(body, 'parentUid', 128),
+            filiationKind,
+            factDate,
+            recordedAt,
+            isExempt,
+            piiPayload,
+            identifiers,
+            expectedSequence,
+            auth,
+          });
+          break;
+        }
+        case 'MARRIAGE':
+          result = await container.civilService.registerMarriage({
+            actId,
+            spouseAUid: readRequiredString(body, 'spouseAUid', 128),
+            spouseBUid: readRequiredString(body, 'spouseBUid', 128),
+            factDate,
+            recordedAt,
+            isExempt,
+            piiPayload,
+            identifiers,
+            expectedSequence,
+            auth,
+          });
+          break;
+        case 'DEATH':
+          result = await container.civilService.registerDeath({
+            actId,
+            subjectUid: readRequiredString(body, 'subjectUid', 128),
+            factDate,
+            recordedAt,
+            subjectAgeYears: readOptionalNumber(body, 'subjectAgeYears'),
+            isExempt,
+            piiPayload,
+            identifiers,
+            expectedSequence,
+            auth,
+          });
+          // Non-blocking best-effort immediate outbox drain after death registration
+          triggerOutboxRelaySweep();
+          break;
+        case 'ANNOTATION': {
+          const annotationKind = readRequiredString(body, 'annotationKind', 32) as AnnotationKind;
+          if (!['RECTIFICATION', 'DISSOLUTION', 'OBSERVATION'].includes(annotationKind)) {
+            throw new ApiRequestError(400, 'INVALID_SCHEMA', 'annotationKind inválido.');
+          }
+          result = await container.civilService.appendAnnotation({
+            actId,
+            subjectUid: readRequiredString(body, 'subjectUid', 128),
+            targetActId: readRequiredString(body, 'targetActId', 128),
+            annotationKind,
+            factDate,
+            recordedAt,
+            isExempt,
+            piiPayload,
+            identifiers,
+            expectedSequence,
+            auth,
+          });
+          break;
+        }
+      }
+
+      res.status(201).json({
+        act: {
+          id: result.act.id,
+          actType: result.act.actType,
+          subjectUid: result.act.subjectUid,
+          sequence: result.act.sequence,
+          entryHash: result.act.entryHash,
+          prevHash: result.act.prevHash,
+          factDate: result.act.factDate,
+          recordedAt: result.act.recordedAt,
+          signatureAlg: result.act.signature.alg,
+        },
+        timeliness: result.timeliness,
+        ledgerHead: {
+          lastSequence: result.state.lastSequence,
+          lastHash: result.state.lastHash,
+          actCount: result.state.actCount,
+        },
+      });
+    } catch (err) {
+      sendSanitizedError(res, err);
+    }
+  });
+
+  // 2. POST /api/civil/certificates
+  app.post('/api/civil/certificates', async (req: GuardedRequest, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const purpose = readRequiredString(body, 'purpose', 256);
+      const targetTerritory = readOptionalString(body, 'targetTerritory', 128);
+
+      await runGuarded(req, res, {
+        resource: 'ISSUANCE',
+        permission: 'CREATE',
+        purpose,
+        targetTerritory,
+      });
+      if (res.headersSent || !req.accessContext) return;
+
+      const certType = readRequiredString(body, 'certificateType', 32);
+      if (!['BIRTH', 'MARRIAGE', 'DEATH', 'NARRATIVE'].includes(certType)) {
+        throw new ApiRequestError(400, 'INVALID_SCHEMA', 'certificateType inválido.');
+      }
+
+      const container = getApiContainer();
+      const certificateId = readOptionalString(body, 'certificateId', 128) ?? `CERT-${randomUUID()}`;
+      const idempotencyKey = readRequiredString(body, 'idempotencyKey', 256);
+
+      const issued = await issueCertificate(
+        {
+          certificateId,
+          idempotencyKey,
+          subjectUid: readRequiredString(body, 'subjectUid', 128),
+          certificateType: certType as 'BIRTH' | 'MARRIAGE' | 'DEATH' | 'NARRATIVE',
+          approvalDate: readRequiredString(body, 'approvalDate', 64),
+          issuedAt: readOptionalString(body, 'issuedAt', 64),
+          qrValidForHours: readOptionalNumber(body, 'qrValidForHours'),
+          issuer: readOptionalString(body, 'issuer', 128) ?? req.accessContext.subject.organization,
+          keyId: container.signingKeyId,
+          jurisdiction: readOptionalString(body, 'jurisdiction', 128),
+          isExempt: readOptionalBoolean(body, 'isExempt'),
+          minimizedCertificateData: readPlainObjectField(body, 'minimizedCertificateData'),
+          identifiers: readIdentifiers(body),
+          auth: {
+            subject: req.accessContext.subject,
+            session: req.accessContext.session,
+            purpose,
+            targetTerritory,
+          },
+        },
+        {
+          actRepository: container.civilRepo,
+          certificateRegistry: container.civilRepo,
+          calendarPort: container.calendarPort,
+          crypto: container.crypto,
+          trustedKeysById: container.trustedKeysById,
+        }
+      );
+
+      res.status(issued.idempotentReplay ? 200 : 201).json({
+        idempotentReplay: issued.idempotentReplay,
+        deadline: issued.deadline,
+        certificate: {
+          id: issued.record.id,
+          subjectUid: issued.record.subjectUid,
+          certificateType: issued.record.certificateType,
+          asOfSequence: issued.record.asOfSequence,
+          stateHash: issued.record.stateHash,
+          approvalDate: issued.record.approvalDate,
+          issuedAt: issued.record.issuedAt,
+          timeliness: issued.record.timeliness,
+          status: issued.record.status,
+        },
+        qrPayload: issued.qrPayload,
+      });
+    } catch (err) {
+      sendSanitizedError(res, err);
+    }
+  });
+
+  // 3. POST /api/civil/certificates/verify
+  app.post('/api/civil/certificates/verify', async (req: GuardedRequest, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const purpose = readRequiredString(body, 'purpose', 256);
+      const targetTerritory = readOptionalString(body, 'targetTerritory', 128);
+
+      await runGuarded(req, res, {
+        resource: 'VALIDATION',
+        permission: 'READ',
+        purpose,
+        targetTerritory,
+      });
+      if (res.headersSent || !req.accessContext) return;
+
+      const qrPayloadRaw = body.qrPayload;
+      if (!isPlainObject(qrPayloadRaw)) {
+        throw new ApiRequestError(400, 'INVALID_SCHEMA', 'qrPayload obrigatório.');
+      }
+
+      const qrPayload = qrPayloadRaw as unknown as CertificateQrPayload;
+      const container = getApiContainer();
+
+      const offlineCheck = verifyCertificateOffline({
+        qrPayload,
+        trustedKeysById: container.trustedKeysById,
+        crypto: container.crypto,
+      });
+
+      let liveRevocationStatus = offlineCheck.revocationStatus;
+      if (typeof qrPayload.certificateId === 'string' && qrPayload.certificateId.trim()) {
+        const stored: CertificateIssuanceRecord | null = await container.civilRepo.findById(
+          qrPayload.certificateId.trim()
+        );
+        if (stored) {
+          liveRevocationStatus = stored.status === 'revoked' ? 'REVOKED' : 'ACTIVE';
+        }
+      }
+
+      res.status(200).json({
+        cryptoStatus: offlineCheck.cryptoStatus,
+        revocationStatus: liveRevocationStatus,
+        temporalCoherenceValid: offlineCheck.temporalCoherenceValid,
+        qrWindowStatus: offlineCheck.qrWindowStatus,
+        reasonCode: offlineCheck.reasonCode,
+        verifiedAt: offlineCheck.verifiedAt,
+        certificateId: typeof qrPayload.certificateId === 'string' ? qrPayload.certificateId : null,
+        certificateType:
+          typeof qrPayload.certificateType === 'string' ? qrPayload.certificateType : null,
+        asOfSequence:
+          typeof qrPayload.asOfSequence === 'number' ? qrPayload.asOfSequence : null,
+        keyId: typeof qrPayload.keyId === 'string' ? qrPayload.keyId : null,
+        algorithm: 'Ed25519',
+      });
+    } catch (err) {
+      sendSanitizedError(res, err);
+    }
+  });
+
+  // 4. POST /api/identity/lifecycle
+  app.post('/api/identity/lifecycle', async (req: GuardedRequest, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const action = readRequiredString(body, 'action', 32);
+      const purpose = readRequiredString(body, 'purpose', 256);
+      const targetTerritory = readOptionalString(body, 'targetTerritory', 128);
+
+      let resource: ResourceScope = 'CITIZEN';
+      let permission: Permission;
+      if (action === 'PROVISION') {
+        permission = 'CREATE';
+      } else if (
+        action === 'ACTIVATE' ||
+        action === 'SUSPEND' ||
+        action === 'LIFT_SUSPENSION' ||
+        action === 'REVOKE'
+      ) {
+        permission = 'APPROVE';
+      } else if (action === 'RENEW') {
+        resource = 'ISSUANCE';
+        permission = 'CREATE';
+      } else {
+        throw new ApiRequestError(400, 'INVALID_ACTION', 'action de ciclo de vida inválida.');
+      }
+
+      await runGuarded(req, res, {
+        resource,
+        permission,
+        purpose,
+        targetTerritory,
+      });
+      if (res.headersSent || !req.accessContext) return;
+
+      const container = getApiContainer();
+      const auth = {
+        subject: req.accessContext.subject,
+        session: req.accessContext.session,
+        purpose,
+        targetTerritory,
+      };
+      const eventId = readOptionalString(body, 'eventId', 128) ?? `IDEVT-${randomUUID()}`;
+      const idempotencyKey = readRequiredString(body, 'idempotencyKey', 256);
+      const citizenUid = readRequiredString(body, 'citizenUid', 128);
+      const piiPayload = readPlainObjectField(body, 'piiPayload');
+      const occurredAt = readOptionalString(body, 'occurredAt', 64);
+
+      let result;
+      switch (action) {
+        case 'PROVISION':
+          result = await container.identityService.provisionIdentity({
+            eventId,
+            idempotencyKey,
+            citizenUid,
+            nuiRaw: readRequiredString(body, 'nuiRaw', 128),
+            loaLevel: readLoALevel(body, 'loaLevel'),
+            piiPayload,
+            occurredAt,
+            auth,
+          });
+          break;
+        case 'ACTIVATE':
+          result = await container.identityService.activateIdentity({
+            eventId,
+            idempotencyKey,
+            citizenUid,
+            subjectAgeYears: readRequiredNumber(body, 'subjectAgeYears'),
+            loaLevel: readLoALevel(body, 'loaLevel'),
+            piiPayload,
+            expectedSequence: readRequiredNonNegInt(body, 'expectedSequence'),
+            occurredAt,
+            auth,
+          });
+          break;
+        case 'RENEW': {
+          const replacementReason = readOptionalString(
+            body,
+            'replacementReason',
+            64
+          ) as CredentialInvalidationReason | undefined;
+          if (
+            replacementReason !== undefined &&
+            !['SUPERSEDED_BY_RENEWAL', 'LOST_OR_STOLEN', 'COMPROMISED'].includes(replacementReason)
+          ) {
+            throw new ApiRequestError(400, 'INVALID_SCHEMA', 'replacementReason inválido.');
+          }
+          result = await container.identityService.renewIdentity({
+            eventId,
+            idempotencyKey,
+            citizenUid,
+            subjectAgeYears: readRequiredNumber(body, 'subjectAgeYears'),
+            loaLevel: readLoALevel(body, 'loaLevel'),
+            replacementReason,
+            piiPayload,
+            expectedSequence: readRequiredNonNegInt(body, 'expectedSequence'),
+            occurredAt,
+            auth,
+          });
+          break;
+        }
+        case 'SUSPEND':
+          result = await container.identityService.suspendIdentity({
+            eventId,
+            idempotencyKey,
+            citizenUid,
+            reason: readRequiredString(body, 'reason', 256),
+            piiPayload,
+            expectedSequence: readRequiredNonNegInt(body, 'expectedSequence'),
+            occurredAt,
+            auth,
+          });
+          break;
+        case 'LIFT_SUSPENSION':
+          result = await container.identityService.liftSuspension({
+            eventId,
+            idempotencyKey,
+            citizenUid,
+            justification: readRequiredString(body, 'justification', 256),
+            piiPayload,
+            expectedSequence: readRequiredNonNegInt(body, 'expectedSequence'),
+            occurredAt,
+            auth,
+          });
+          break;
+        case 'REVOKE': {
+          const reason = readRequiredString(body, 'reason', 64) as RevocationReason;
+          if (!['CIVIL_DEATH', 'CONFIRMED_FRAUD', 'JUDICIAL_ORDER'].includes(reason)) {
+            throw new ApiRequestError(400, 'INVALID_SCHEMA', 'reason de revogação inválido.');
+          }
+          result = await container.identityService.revokeIdentity({
+            eventId,
+            idempotencyKey,
+            citizenUid,
+            reason,
+            piiPayload,
+            expectedSequence: readRequiredNonNegInt(body, 'expectedSequence'),
+            occurredAt,
+            auth,
+          });
+          break;
+        }
+      }
+
+      res.status(result.idempotentReplay ? 200 : 201).json({
+        idempotentReplay: result.idempotentReplay,
+        state: result.state,
+        transition: result.transitionEvent
+          ? {
+              id: result.transitionEvent.id,
+              transitionType: result.transitionEvent.transitionType,
+              sequence: result.transitionEvent.sequence,
+              entryHash: result.transitionEvent.entryHash,
+              occurredAt: result.transitionEvent.occurredAt,
+            }
+          : null,
+      });
+    } catch (err) {
+      sendSanitizedError(res, err);
+    }
+  });
+
+  // 5. POST /api/credentials/issue
+  app.post('/api/credentials/issue', async (req: GuardedRequest, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const purpose = readRequiredString(body, 'purpose', 256);
+      const targetTerritory = readOptionalString(body, 'targetTerritory', 128);
+
+      await runGuarded(req, res, {
+        resource: 'ISSUANCE',
+        permission: 'ISSUE_CARD',
+        purpose,
+        targetTerritory,
+      });
+      if (res.headersSent || !req.accessContext) return;
+
+      const container = getApiContainer();
+      const credentialId = readOptionalString(body, 'credentialId', 128) ?? `CRED-${randomUUID()}`;
+      const idempotencyKey = readRequiredString(body, 'idempotencyKey', 256);
+
+      const issued = await issueDigitalIdCredential(
+        {
+          credentialId,
+          idempotencyKey,
+          citizenUid: readRequiredString(body, 'citizenUid', 128),
+          subjectAgeYears: readRequiredNumber(body, 'subjectAgeYears'),
+          issuedAt: readOptionalString(body, 'issuedAt', 64),
+          issuerId: readOptionalString(body, 'issuerId', 128) ?? req.accessContext.subject.organization,
+          keyId: container.signingKeyId,
+          fullAttributes: readPlainObjectField(body, 'fullAttributes'),
+          auth: {
+            subject: req.accessContext.subject,
+            session: req.accessContext.session,
+            purpose,
+            targetTerritory,
+          },
+        },
+        {
+          identityRepository: container.identityRepo,
+          civilActRepository: container.civilRepo,
+          credentialRepository: container.credentialRepo,
+          crypto: container.crypto,
+          trustedKeysById: container.trustedKeysById,
+          policy: DEFAULT_IDENTITY_POLICY,
+        }
+      );
+
+      res.status(issued.idempotentReplay ? 200 : 201).json({
+        idempotentReplay: issued.idempotentReplay,
+        credential: {
+          id: issued.record.id,
+          citizenUid: issued.record.citizenUid,
+          nuiHash: issued.record.nuiHash,
+          credentialVersion: issued.record.credentialVersion,
+          identityAsOfSequence: issued.record.identityAsOfSequence,
+          birthActSequence: issued.record.birthActSequence,
+          policyVersion: issued.record.policyVersion,
+          issuedAt: issued.record.issuedAt,
+          expiresAt: issued.record.expiresAt,
+          isLifetime: issued.record.isLifetime,
+          issuerId: issued.record.issuerId,
+          keyId: issued.record.keyId,
+          status: issued.record.status,
+          algorithm: 'Ed25519',
+        },
+        qrPayload: issued.qrPayload,
+      });
+    } catch (err) {
+      sendSanitizedError(res, err);
+    }
+  });
+
+  // 6. POST /api/credentials/verify (purpose-minimized response)
+  app.post('/api/credentials/verify', async (req: GuardedRequest, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const purpose = readRequiredString(body, 'purpose', 256);
+      const targetTerritory = readOptionalString(body, 'targetTerritory', 128);
+
+      await runGuarded(req, res, {
+        resource: 'VALIDATION',
+        permission: 'READ',
+        purpose,
+        targetTerritory,
+      });
+      if (res.headersSent || !req.accessContext) return;
+
+      const qrPayloadRaw = body.qrPayload;
+      if (!isPlainObject(qrPayloadRaw)) {
+        throw new ApiRequestError(400, 'INVALID_SCHEMA', 'qrPayload obrigatório.');
+      }
+
+      const qrPayload = qrPayloadRaw as unknown as DigitalIdQrPayload;
+      const container = getApiContainer();
+
+      const offlineCheck = verifyDigitalIdCredentialOffline({
+        qrPayload,
+        trustedKeysById: container.trustedKeysById,
+        crypto: container.crypto,
+      });
+
+      let revocationStatus: DigitalIdRevocationStatus = offlineCheck.revocationStatus;
+      let revocationReason = offlineCheck.revocationReason;
+
+      if (typeof qrPayload.nuiHash === 'string' && /^[a-f0-9]{64}$/i.test(qrPayload.nuiHash)) {
+        const state: ProjectedIdentityState | null = await container.identityRepo.findByNuiHash(
+          qrPayload.nuiHash
+        );
+        if (state) {
+          if (state.status === 'REVOKED') {
+            revocationStatus = 'REVOKED';
+            revocationReason = state.revocationReason;
+          } else if (
+            typeof qrPayload.credentialVersion === 'number' &&
+            state.credentialVersion > qrPayload.credentialVersion
+          ) {
+            revocationStatus = 'SUPERSEDED';
+            revocationReason = 'SUPERSEDED_BY_RENEWAL';
+          } else if (state.status === 'ACTIVE') {
+            const matched = state.credentials.find(
+              (c) => c.credentialVersion === qrPayload.credentialVersion
+            );
+            if (matched?.status === 'INVALIDATED') {
+              revocationStatus = 'SUPERSEDED';
+              revocationReason = matched.invalidationReason;
+            } else if (matched?.status === 'ACTIVE') {
+              revocationStatus = 'ACTIVE';
+            }
+          }
+        }
+      }
+
+      res.status(200).json({
+        cryptoStatus: offlineCheck.cryptoStatus,
+        revocationStatus,
+        ...(revocationReason ? { revocationReason } : {}),
+        temporalValid: offlineCheck.temporalValid,
+        reasonCode: offlineCheck.reasonCode,
+        verifiedAt: offlineCheck.verifiedAt,
+        credentialId: typeof qrPayload.credentialId === 'string' ? qrPayload.credentialId : null,
+        credentialVersion:
+          typeof qrPayload.credentialVersion === 'number' ? qrPayload.credentialVersion : null,
+        isLifetime: typeof qrPayload.isLifetime === 'boolean' ? qrPayload.isLifetime : null,
+        expiresAt:
+          qrPayload.isLifetime === true
+            ? null
+            : typeof qrPayload.expiresAt === 'string'
+            ? qrPayload.expiresAt
+            : null,
+        issuedAt: typeof qrPayload.issuedAt === 'string' ? qrPayload.issuedAt : null,
+        issuerId: typeof qrPayload.issuerId === 'string' ? qrPayload.issuerId : null,
+        keyId: typeof qrPayload.keyId === 'string' ? qrPayload.keyId : null,
+        algorithm: 'Ed25519',
+        offlineLimits: offlineCheck.offlineLimits,
+      });
+    } catch (err) {
+      sendSanitizedError(res, err);
+    }
+  });
+
+  // Catch-all 404 for unknown API routes
+  app.use((_req, res) => {
+    res.status(404).json({ error: 'NOT_FOUND', code: 'ROUTE_NOT_FOUND' });
+  });
+
+  // Express error middleware (body-parser errors / unexpected rejections)
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    sendSanitizedError(res, err);
+  });
+
+  return app;
+}
+
+export function startApiServer(): {
+  readonly server: Server;
+  readonly stop: () => Promise<void>;
+} {
+  const portRaw = Number.parseInt(process.env.PORT ?? String(DEFAULT_PORT), 10);
+  const port = Number.isFinite(portRaw) && portRaw > 0 ? portRaw : DEFAULT_PORT;
+  const host = process.env.HOST?.trim() || '0.0.0.0';
+
+  const intervalRaw = Number.parseInt(
+    process.env.OUTBOX_RELAY_INTERVAL_MS ?? String(DEFAULT_OUTBOX_INTERVAL_MS),
+    10
+  );
+  const relayIntervalMs =
+    Number.isFinite(intervalRaw) && intervalRaw >= MIN_OUTBOX_INTERVAL_MS
+      ? intervalRaw
+      : DEFAULT_OUTBOX_INTERVAL_MS;
+
+  const app = createApiApp();
+  const server = app.listen(port, host, () => {
+    // Startup persistent outbox recovery sweep (non-blocking)
+    triggerOutboxRelaySweep();
+  });
+
+  const relayTimer = setInterval(() => {
+    triggerOutboxRelaySweep();
+  }, relayIntervalMs);
+  relayTimer.unref();
+
+  const stop = async (): Promise<void> => {
+    clearInterval(relayTimer);
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+  };
+
+  return { server, stop };
+}
+
+const isDirectExecution = (() => {
+  const entry = process.argv[1] ?? '';
+  return /api-server\.(ts|js|mjs|cjs)$/i.test(entry);
+})();
+
+if (isDirectExecution) {
+  const instance = startApiServer();
+  const shutdown = () => {
+    void instance.stop().finally(() => {
+      process.exit(0);
+    });
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
+}
