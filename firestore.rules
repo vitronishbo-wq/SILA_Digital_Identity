@@ -1,8 +1,64 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+
+    // Default deny catch-all (Zero Trust defense in depth)
     match /{document=**} {
-      allow read, write: if true;
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidConsentRevocation() {
+      return existing().subjectUid is string
+        && existing().subjectUid == request.auth.uid
+        && existing().status == 'active'
+        && incoming().subjectUid == existing().subjectUid
+        && incoming().status == 'revoked'
+        && incoming().revokedAt is timestamp
+        && incoming().revokedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'revokedAt']);
+    }
+
+    // Encrypted identity envelopes: titular read-only; all mutations via backend
+    match /identities/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && request.auth.uid == uid;
+      allow list: if isSignedIn() && existing().uid == request.auth.uid;
+      allow write: if false;
+    }
+
+    // Lei n.º 22/11 citizen consents: titular read and active -> revoked transition only
+    match /consents/{id} {
+      allow get: if isSignedIn() && isValidId(id) && existing().subjectUid == request.auth.uid;
+      allow list: if isSignedIn() && existing().subjectUid == request.auth.uid;
+      allow update: if isSignedIn() && isValidId(id) && isValidConsentRevocation();
+      allow create, delete: if false;
+    }
+
+    // Append-only audit logs: titular read-only; no client mutations
+    match /audit_logs/{id} {
+      allow get: if isSignedIn() && isValidId(id) && existing().subjectUid == request.auth.uid;
+      allow list: if isSignedIn() && existing().subjectUid == request.auth.uid;
+      allow create, update, delete: if false;
+    }
+
+    // Internal domain outbox: completely closed to client SDKs
+    match /outbox_events/{id} {
+      allow read, create, update, delete: if false;
     }
   }
 }
