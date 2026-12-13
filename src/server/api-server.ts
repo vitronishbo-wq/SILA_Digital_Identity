@@ -25,7 +25,16 @@ import {
   verifyDigitalIdCredentialOffline,
   type DigitalIdQrPayload,
   type DigitalIdRevocationStatus,
+  type SignedIdentityRevocationList,
 } from '../core/application/identity-credential-issuer';
+import {
+  createEkycSession,
+  signContractEvidence,
+} from '../core/application/b2b-ekyc-service';
+import {
+  B2bDomainError,
+  type ContractEvidenceSource,
+} from '../core/domain/b2b-verification';
 import type {
   AccessSubject,
   InstitutionalRole,
@@ -61,6 +70,7 @@ import {
   type SubjectDirectoryPort,
 } from '../infrastructure/http/access-guard';
 import { getAdminFirestore } from '../infrastructure/persistence/firebase-admin';
+import { FirestoreB2bRepository } from '../infrastructure/persistence/firestore-b2b-repository';
 import { FirestoreCivilRepository } from '../infrastructure/persistence/firestore-civil-repository';
 import {
   FirestoreDigitalIdCredentialRepository,
@@ -70,6 +80,10 @@ import { OutboxEventRelay } from '../infrastructure/persistence/outbox-event-rel
 
 const DEFAULT_PORT = 3000;
 const DEFAULT_MAX_BODY_LIMIT = '128kb';
+const MAX_B2B_DOCUMENT_BYTES = 128 * 1024;
+const PRIVATE_PILOT_ATTESTATION_SCOPE = 'PRIVATE_PILOT_ATTESTATION' as const;
+const PRIVATE_PILOT_ATTESTATION_NOTICE =
+  'Atestação privada de piloto B2B; não constitui emissão, certificação nem validação estatal.';
 const DEFAULT_OUTBOX_INTERVAL_MS = 30_000;
 const MIN_OUTBOX_INTERVAL_MS = 5_000;
 const MAX_STRING_LEN = 512;
@@ -261,6 +275,53 @@ function readIdentifiers(
       value: readRequiredString(item, 'value', 128),
     };
   });
+}
+
+function assertNoClientContextOverride(body: Record<string, unknown>): void {
+  const forbiddenKeys = [
+    'relyingPartyOrgId',
+    'organization',
+    'role',
+    'territories',
+    'actorUid',
+    'subject',
+  ];
+  for (const key of forbiddenKeys) {
+    if (body[key] !== undefined) {
+      throw new ApiRequestError(
+        403,
+        'CLIENT_CONTEXT_OVERRIDE_FORBIDDEN',
+        'Perfil, organização e território são derivados exclusivamente do AccessGuard.'
+      );
+    }
+  }
+}
+
+function decodeB2bDocumentBase64Strict(rawB64: string): Uint8Array {
+  const cleaned = rawB64.replace(/\s+/g, '');
+  if (!cleaned || cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) {
+    throw new ApiRequestError(400, 'INVALID_SCHEMA', 'documentBase64 inválido.');
+  }
+
+  const padding = cleaned.endsWith('==') ? 2 : cleaned.endsWith('=') ? 1 : 0;
+  const exactByteLen = (cleaned.length * 3) / 4 - padding;
+  if (exactByteLen <= 0 || exactByteLen > MAX_B2B_DOCUMENT_BYTES) {
+    throw new ApiRequestError(
+      413,
+      'DOCUMENT_TOO_LARGE',
+      'Documento excede o limite estrito de 128 KB.'
+    );
+  }
+
+  const decoded = Buffer.from(cleaned, 'base64');
+  if (decoded.byteLength === 0 || decoded.byteLength > MAX_B2B_DOCUMENT_BYTES) {
+    throw new ApiRequestError(
+      413,
+      'DOCUMENT_TOO_LARGE',
+      'Documento excede o limite estrito de 128 KB.'
+    );
+  }
+  return new Uint8Array(decoded);
 }
 
 function resolveAllowedOrigins(): ReadonlySet<string> {
@@ -522,6 +583,7 @@ interface ApiContainer {
   readonly civilRepo: FirestoreCivilRepository;
   readonly identityRepo: FirestoreIdentityRepository;
   readonly credentialRepo: FirestoreDigitalIdCredentialRepository;
+  readonly b2bRepo: FirestoreB2bRepository;
   readonly calendarPort: InstitutionalCalendarPort;
   readonly outbox: EventOutboxPort;
   readonly accessGuard: ReturnType<typeof createAccessGuard>;
@@ -543,6 +605,11 @@ function getApiContainer(): ApiContainer {
   const civilRepo = new FirestoreCivilRepository(db);
   const identityRepo = new FirestoreIdentityRepository(db);
   const credentialRepo = new FirestoreDigitalIdCredentialRepository(db);
+  const b2bRepo = new FirestoreB2bRepository({
+    db,
+    crypto,
+    trustedKeysById: keys.trustedKeysById,
+  });
   const calendarPort = new FirestoreInstitutionalCalendar(db);
   const outbox = new FirestoreEventOutbox(db);
   const subjectDirectory = new FirestoreSubjectDirectory(db);
@@ -580,6 +647,7 @@ function getApiContainer(): ApiContainer {
     civilRepo,
     identityRepo,
     credentialRepo,
+    b2bRepo,
     calendarPort,
     outbox,
     accessGuard,
@@ -646,12 +714,14 @@ function runGuarded(
 }
 
 function mapDomainErrorStatus(code: string): number {
-  if (code.startsWith('DENY_')) return 403;
+  if (code.startsWith('DENY_') || code === 'CLIENT_CONTEXT_OVERRIDE_FORBIDDEN') return 403;
+  if (code === 'PAYLOAD_TOO_LARGE' || code === 'DOCUMENT_TOO_LARGE') return 413;
   if (
     code === 'OPTIMISTIC_CONCURRENCY_CONFLICT' ||
     code === 'CHAIN_CONTINUITY_CONFLICT' ||
     code === 'IDEMPOTENCY_CONFLICT' ||
     code === 'APPEND_ONLY_OVERWRITE_FORBIDDEN' ||
+    code === 'OUTBOX_EVENT_ALREADY_EXISTS' ||
     code === 'IDENTITY_ALREADY_EXISTS' ||
     code === 'NUI_ALREADY_BOUND' ||
     code === 'BIRTH_ALREADY_REGISTERED' ||
@@ -664,15 +734,22 @@ function mapDomainErrorStatus(code: string): number {
     code === 'IDENTITY_NOT_FOUND' ||
     code === 'CERTIFICATE_NOT_FOUND' ||
     code === 'CIVIL_LEDGER_EMPTY' ||
-    code === 'CIVIL_LEDGER_MISSING'
+    code === 'CIVIL_LEDGER_MISSING' ||
+    code === 'CONSENT_NOT_FOUND' ||
+    code === 'EKYC_SESSION_NOT_FOUND' ||
+    code === 'DOCUMENT_NOT_FOUND'
   ) {
     return 404;
   }
   if (
     code === 'CRYPTO_CONFIG_ERROR' ||
     code === 'UNKNOWN_SIGNING_KEY_ID' ||
+    code === 'UNKNOWN_SESSION_SIGNING_KEY' ||
     code === 'ATOMIC_OUTBOX_UNSUPPORTED' ||
-    code === 'ATOMIC_COMMIT_UNSUPPORTED'
+    code === 'ATOMIC_COMMIT_UNSUPPORTED' ||
+    code === 'ATOMIC_PERSISTENCE_UNSUPPORTED' ||
+    code === 'TRUSTED_DOCUMENT_RESOLVER_UNAVAILABLE' ||
+    code === 'SHA256_SUBTLE_UNAVAILABLE'
   ) {
     return 503;
   }
@@ -687,7 +764,11 @@ function sendSanitizedError(res: Response, err: unknown): void {
     return;
   }
 
-  if (err instanceof CivilDomainError || err instanceof IdentityDomainError) {
+  if (
+    err instanceof CivilDomainError ||
+    err instanceof IdentityDomainError ||
+    err instanceof B2bDomainError
+  ) {
     res.status(mapDomainErrorStatus(err.code)).json({
       error: 'DOMAIN_REJECTED',
       code: err.code,
@@ -1384,6 +1465,215 @@ export function createApiApp() {
         keyId: typeof qrPayload.keyId === 'string' ? qrPayload.keyId : null,
         algorithm: 'Ed25519',
         offlineLimits: offlineCheck.offlineLimits,
+      });
+    } catch (err) {
+      sendSanitizedError(res, err);
+    }
+  });
+
+  // 7. POST /api/b2b/ekyc/sessions (Microcrédito / Onboarding B2B e-KYC)
+  app.post('/api/b2b/ekyc/sessions', async (req: GuardedRequest, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const purpose = readRequiredString(body, 'purpose', 256);
+      const targetTerritory = readOptionalString(body, 'targetTerritory', 128);
+
+      await runGuarded(req, res, {
+        resource: 'VALIDATION',
+        permission: 'READ',
+        purpose,
+        targetTerritory,
+      });
+      if (res.headersSent || !req.accessContext) return;
+
+      assertNoClientContextOverride(body);
+
+      const requestedClaimsRaw = body.requestedClaims;
+      if (!Array.isArray(requestedClaimsRaw) || requestedClaimsRaw.length > MAX_ARRAY_LEN) {
+        throw new ApiRequestError(400, 'INVALID_SCHEMA', 'requestedClaims inválido.');
+      }
+
+      if (!isPlainObject(body.qrPayload)) {
+        throw new ApiRequestError(400, 'INVALID_SCHEMA', 'qrPayload obrigatório.');
+      }
+
+      const disclosedAttributes =
+        body.disclosedAttributes === undefined
+          ? undefined
+          : readPlainObjectField(body, 'disclosedAttributes');
+
+      const revocationList =
+        body.revocationList === undefined || body.revocationList === null
+          ? null
+          : (readPlainObjectField(body, 'revocationList') as unknown as SignedIdentityRevocationList);
+
+      const container = getApiContainer();
+      const sessionId = readOptionalString(body, 'sessionId', 128) ?? `B2B-SESS-${randomUUID()}`;
+      const idempotencyKey = readRequiredString(body, 'idempotencyKey', 256);
+      const subjectUid = readRequiredString(body, 'subjectUid', 128);
+      const consentId = readRequiredString(body, 'consentId', 128);
+      const verifiedAt = readOptionalString(body, 'verifiedAt', 64);
+      const sessionTtlSeconds = readOptionalNumber(body, 'sessionTtlSeconds');
+      const maxRevocationAgeSeconds = readOptionalNumber(body, 'maxRevocationAgeSeconds');
+
+      const result = await createEkycSession(
+        {
+          sessionId,
+          idempotencyKey,
+          relyingPartyOrgId: req.accessContext.subject.organization,
+          subjectUid,
+          consentId,
+          purpose,
+          requestedClaims: requestedClaimsRaw,
+          qrPayload: body.qrPayload as unknown as DigitalIdQrPayload,
+          revocationList,
+          maxRevocationAgeSeconds,
+          disclosedAttributes,
+          keyId: container.signingKeyId,
+          verifiedAt,
+          sessionTtlSeconds,
+          auth: {
+            subject: req.accessContext.subject,
+            session: req.accessContext.session,
+            purpose,
+            targetTerritory,
+          },
+        },
+        {
+          consentLookup: container.b2bRepo,
+          evidenceRepository: container.b2bRepo,
+          crypto: container.crypto,
+          trustedKeysById: container.trustedKeysById,
+          documentResolver: container.b2bRepo,
+        }
+      );
+
+      res.status(result.idempotentReplay ? 200 : 201).json({
+        attestationScope: PRIVATE_PILOT_ATTESTATION_SCOPE,
+        attestationNotice: PRIVATE_PILOT_ATTESTATION_NOTICE,
+        idempotentReplay: result.idempotentReplay,
+        session: result.session,
+      });
+    } catch (err) {
+      sendSanitizedError(res, err);
+    }
+  });
+
+  // 8. POST /api/b2b/contracts/evidence (Recibo de Evidência Contratual B2B)
+  app.post('/api/b2b/contracts/evidence', async (req: GuardedRequest, res: Response) => {
+    try {
+      const contentLengthRaw = req.headers['content-length'];
+      if (typeof contentLengthRaw === 'string') {
+        const len = Number.parseInt(contentLengthRaw, 10);
+        if (Number.isFinite(len) && len > MAX_B2B_DOCUMENT_BYTES) {
+          throw new ApiRequestError(413, 'PAYLOAD_TOO_LARGE', 'Pedido excede o limite de 128 KB.');
+        }
+      }
+
+      const body = req.body as Record<string, unknown>;
+      const purpose = readRequiredString(body, 'purpose', 256);
+      const targetTerritory = readOptionalString(body, 'targetTerritory', 128);
+
+      await runGuarded(req, res, {
+        resource: 'VALIDATION',
+        permission: 'CREATE',
+        purpose,
+        targetTerritory,
+      });
+      if (res.headersSent || !req.accessContext) return;
+
+      assertNoClientContextOverride(body);
+
+      if (
+        body.documentSha256 !== undefined ||
+        body.clientHash !== undefined ||
+        body.sha256 !== undefined ||
+        body.hash !== undefined
+      ) {
+        throw new ApiRequestError(
+          400,
+          'UNTRUSTED_CLIENT_HASH_FORBIDDEN',
+          'Hash de documento enviado pelo cliente não é aceite; enviar bytes em base64 ou documentRefId confiável.'
+        );
+      }
+
+      let documentSource: ContractEvidenceSource;
+      if (body.documentBase64 !== undefined) {
+        if (typeof body.documentBase64 !== 'string') {
+          throw new ApiRequestError(400, 'INVALID_SCHEMA', 'documentBase64 inválido.');
+        }
+        if (body.documentRefId !== undefined) {
+          throw new ApiRequestError(
+            400,
+            'INVALID_SCHEMA',
+            'Informar apenas documentBase64 ou documentRefId, não ambos.'
+          );
+        }
+        const documentBytes = decodeB2bDocumentBase64Strict(body.documentBase64);
+        documentSource = { kind: 'BYTES', documentBytes };
+      } else {
+        const documentRefId = readRequiredString(body, 'documentRefId', 256);
+        documentSource = { kind: 'TRUSTED_REF', documentRefId };
+      }
+
+      const revocationList =
+        body.revocationList === undefined || body.revocationList === null
+          ? null
+          : (readPlainObjectField(body, 'revocationList') as unknown as SignedIdentityRevocationList);
+
+      const qrPayload =
+        body.qrPayload === undefined
+          ? undefined
+          : (readPlainObjectField(body, 'qrPayload') as unknown as DigitalIdQrPayload);
+
+      const container = getApiContainer();
+      const receiptId = readOptionalString(body, 'receiptId', 128) ?? `B2B-RCPT-${randomUUID()}`;
+      const idempotencyKey = readRequiredString(body, 'idempotencyKey', 256);
+      const sessionId = readRequiredString(body, 'sessionId', 128);
+      const subjectUid = readRequiredString(body, 'subjectUid', 128);
+      const consentId = readRequiredString(body, 'consentId', 128);
+      const verifiedAt = readOptionalString(body, 'verifiedAt', 64);
+      const maxRevocationAgeSeconds = readOptionalNumber(body, 'maxRevocationAgeSeconds');
+
+      const result = await signContractEvidence(
+        {
+          request: {
+            receiptId,
+            idempotencyKey,
+            sessionId,
+            relyingPartyOrgId: req.accessContext.subject.organization,
+            subjectUid,
+            consentId,
+            purpose,
+            keyId: container.signingKeyId,
+            verifiedAt,
+            document: documentSource,
+          },
+          qrPayload,
+          revocationList,
+          maxRevocationAgeSeconds,
+          auth: {
+            subject: req.accessContext.subject,
+            session: req.accessContext.session,
+            purpose,
+            targetTerritory,
+          },
+        },
+        {
+          consentLookup: container.b2bRepo,
+          evidenceRepository: container.b2bRepo,
+          crypto: container.crypto,
+          trustedKeysById: container.trustedKeysById,
+          documentResolver: container.b2bRepo,
+          hashRawBytes: (bytes) => createHash('sha256').update(bytes).digest('hex'),
+        }
+      );
+
+      res.status(result.idempotentReplay ? 200 : 201).json({
+        attestationScope: PRIVATE_PILOT_ATTESTATION_SCOPE,
+        attestationNotice: PRIVATE_PILOT_ATTESTATION_NOTICE,
+        idempotentReplay: result.idempotentReplay,
+        receipt: result.receipt,
       });
     } catch (err) {
       sendSanitizedError(res, err);

@@ -9,7 +9,13 @@ import type {
   DigitalIdQrPayload,
   DigitalIdRevocationStatus,
   OfflineVerificationLimits,
+  SignedIdentityRevocationList,
 } from '../core/application/identity-credential-issuer';
+import type {
+  ContractEvidenceReceipt,
+  EkycVerificationSession,
+  RequestedClaimKey,
+} from '../core/domain/b2b-verification';
 
 const DEFAULT_TIMEOUT_MS = 65_000;
 
@@ -133,6 +139,53 @@ export interface IssueDigitalCredentialResponse {
     readonly algorithm: 'Ed25519';
   };
   readonly qrPayload: DigitalIdQrPayload;
+}
+
+export interface CreateB2bEkycSessionRequest {
+  readonly sessionId?: string;
+  readonly idempotencyKey: string;
+  readonly subjectUid: string;
+  readonly consentId: string;
+  readonly purpose: string;
+  readonly targetTerritory?: string;
+  readonly requestedClaims: readonly RequestedClaimKey[];
+  readonly qrPayload: DigitalIdQrPayload;
+  readonly revocationList?: SignedIdentityRevocationList | null;
+  readonly maxRevocationAgeSeconds?: number;
+  readonly disclosedAttributes?: Record<string, unknown>;
+  readonly verifiedAt?: string;
+  readonly sessionTtlSeconds?: number;
+}
+
+export interface CreateB2bEkycSessionResponse {
+  readonly attestationScope: 'PRIVATE_PILOT_ATTESTATION';
+  readonly attestationNotice: string;
+  readonly idempotentReplay: boolean;
+  readonly session: EkycVerificationSession;
+}
+
+export type SignB2bContractEvidenceRequest = {
+  readonly receiptId?: string;
+  readonly idempotencyKey: string;
+  readonly sessionId: string;
+  readonly subjectUid: string;
+  readonly consentId: string;
+  readonly purpose: string;
+  readonly targetTerritory?: string;
+  readonly qrPayload?: DigitalIdQrPayload;
+  readonly revocationList?: SignedIdentityRevocationList | null;
+  readonly maxRevocationAgeSeconds?: number;
+  readonly verifiedAt?: string;
+} & (
+  | { readonly documentBase64: string; readonly documentRefId?: never }
+  | { readonly documentRefId: string; readonly documentBase64?: never }
+);
+
+export interface SignB2bContractEvidenceResponse {
+  readonly attestationScope: 'PRIVATE_PILOT_ATTESTATION';
+  readonly attestationNotice: string;
+  readonly idempotentReplay: boolean;
+  readonly receipt: ContractEvidenceReceipt;
 }
 
 async function resolveBearerToken(): Promise<string | null> {
@@ -305,6 +358,28 @@ export const silaApiClient = {
       method: 'POST',
       body: params,
       requireAuth: true,
+    });
+  },
+
+  createB2bEkycSession(
+    payload: CreateB2bEkycSessionRequest
+  ): Promise<CreateB2bEkycSessionResponse> {
+    return requestJson<CreateB2bEkycSessionResponse>('/api/b2b/ekyc/sessions', {
+      method: 'POST',
+      body: payload,
+      requireAuth: true,
+      timeoutMs: DEFAULT_TIMEOUT_MS,
+    });
+  },
+
+  signB2bContractEvidence(
+    payload: SignB2bContractEvidenceRequest
+  ): Promise<SignB2bContractEvidenceResponse> {
+    return requestJson<SignB2bContractEvidenceResponse>('/api/b2b/contracts/evidence', {
+      method: 'POST',
+      body: payload,
+      requireAuth: true,
+      timeoutMs: DEFAULT_TIMEOUT_MS,
     });
   },
 };
