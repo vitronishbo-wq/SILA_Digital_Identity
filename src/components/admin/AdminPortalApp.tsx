@@ -137,11 +137,13 @@ interface AdminPortalAppProps {
   onSelectCitizen: (citizen: Citizen) => void;
   onOpenCitizenPwa?: () => void;
   onOpenPublicVerifier?: () => void;
+  onLogout?: () => void;
 }
 
 export const AdminPortalApp: React.FC<AdminPortalAppProps> = ({
   citizens = DEMO_CITIZENS,
-  onOpenCitizenPwa
+  onOpenCitizenPwa,
+  onLogout
 }) => {
   const [activeTab, setActiveTab] = useState<AdminNavTab>('INICIO');
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(false);
@@ -328,7 +330,10 @@ export const AdminPortalApp: React.FC<AdminPortalAppProps> = ({
         onToggleCollapse={() => setIsSidebarCollapsed(!isSidebarCollapsed)}
         onOpenCitizenPwa={onOpenCitizenPwa}
         onOpenProfile={() => setActiveTab('CONFIGURACOES')}
-        onLogout={() => showNotification('Sessão encerrada com segurança.')}
+        onLogout={() => {
+          showNotification('Sessão encerrada com segurança.');
+          onLogout?.();
+        }}
       />
 
       {/* CAMADA 1 — MAIN CONTENT AREA WITH SHELL HEADER & ERROR BOUNDARY */}
@@ -341,7 +346,10 @@ export const AdminPortalApp: React.FC<AdminPortalAppProps> = ({
           onSearchChange={setSearchQuery}
           onTabChange={setActiveTab}
           onOpenProfile={() => setActiveTab('CONFIGURACOES')}
-          onLogout={() => showNotification('Sessão encerrada com segurança.')}
+          onLogout={() => {
+            showNotification('Sessão encerrada com segurança.');
+            onLogout?.();
+          }}
           onOpenRoleSwitcher={() => setShowRoleSwitcherModal(true)}
           onOpenReauth={() => setShowReauthModal(true)}
           onOpenPolicyInspector={() => setShowPolicyInspector(true)}
@@ -358,7 +366,10 @@ export const AdminPortalApp: React.FC<AdminPortalAppProps> = ({
           onOpenReauth={() => setShowReauthModal(true)}
           onOpenRecovery={() => setShowRecoveryModal(true)}
           onOpenPolicyInspector={() => setShowPolicyInspector(true)}
-          onLogoutNotification={() => showNotification('Sessão encerrada com segurança.')}
+          onLogoutNotification={() => {
+            showNotification('Sessão encerrada com segurança.');
+            onLogout?.();
+          }}
         />
 
         <AdminErrorBoundary>

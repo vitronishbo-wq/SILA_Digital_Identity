@@ -23,6 +23,52 @@
   animation: shake 0.4s ease-in-out;
 }
 
+/* Login scenic backdrop positioning across desktop (1440/1280) and mobile (430/375) */
+.sila-login-backdrop-img {
+  object-fit: cover;
+  object-position: center center;
+}
+
+.sila-login-scrim {
+  background:
+    radial-gradient(ellipse 46% 54% at 50% 52%, rgba(7, 8, 12, 0.72) 0%, rgba(7, 8, 12, 0.24) 68%, transparent 100%),
+    linear-gradient(180deg, rgba(6, 7, 10, 0.68) 0%, rgba(6, 7, 10, 0.26) 38%, rgba(6, 7, 10, 0.34) 68%, rgba(6, 7, 10, 0.86) 100%);
+}
+
+@media (max-width: 1279px) {
+  .sila-login-backdrop-img {
+    object-position: 46% center;
+  }
+}
+
+@media (max-width: 767px) {
+  .sila-login-backdrop-img {
+    object-position: 24% 18%;
+  }
+
+  .sila-login-scrim {
+    background:
+      linear-gradient(180deg, rgba(6, 7, 10, 0.82) 0%, rgba(6, 7, 10, 0.74) 45%, rgba(6, 7, 10, 0.90) 100%);
+  }
+}
+
+@media (max-width: 430px) {
+  .sila-login-backdrop-img {
+    object-position: 22% 14%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
 /* Sleek dark scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
@@ -38,5 +84,3 @@
 ::-webkit-scrollbar-thumb:hover {
   background: #3f3f46;
 }
-
-

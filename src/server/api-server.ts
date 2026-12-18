@@ -77,6 +77,15 @@ import {
   FirestoreIdentityRepository,
 } from '../infrastructure/persistence/firestore-identity-repository';
 import { OutboxEventRelay } from '../infrastructure/persistence/outbox-event-relay';
+import {
+  CitizenAuthError,
+  CitizenAuthService,
+  FirestoreCitizenAuthStore,
+} from './citizen-auth';
+import type {
+  AuthenticationResponseJSON,
+  RegistrationResponseJSON,
+} from '@simplewebauthn/server';
 
 const DEFAULT_PORT = 3000;
 const DEFAULT_MAX_BODY_LIMIT = '128kb';
@@ -590,6 +599,7 @@ interface ApiContainer {
   readonly civilService: CivilRegistryService;
   readonly identityService: CitizenIdentityService;
   readonly outboxRelay: OutboxEventRelay;
+  readonly citizenAuthService: CitizenAuthService;
   readonly signingKeyId: string;
   readonly trustedKeysById: Readonly<Record<string, string>>;
 }
@@ -641,6 +651,10 @@ function getApiContainer(): ApiContainer {
     signingKeyId: keys.signingKeyId,
   });
 
+  const citizenAuthService = new CitizenAuthService({
+    store: new FirestoreCitizenAuthStore(db),
+  });
+
   cachedContainer = {
     db,
     crypto,
@@ -654,6 +668,7 @@ function getApiContainer(): ApiContainer {
     civilService,
     identityService,
     outboxRelay,
+    citizenAuthService,
     signingKeyId: keys.signingKeyId,
     trustedKeysById: keys.trustedKeysById,
   };
@@ -679,6 +694,32 @@ function triggerOutboxRelaySweep(): void {
     });
 }
 
+function extractAuthBearerToken(req: Request): string {
+  const rawHeader = req.headers.authorization;
+  if (!rawHeader || typeof rawHeader !== 'string') {
+    throw new CitizenAuthError(401, 'MISSING_TOKEN', 'Cabeçalho Authorization Bearer obrigatório.');
+  }
+  const match = rawHeader.match(/^Bearer\s+(.+)$/i);
+  const token = match?.[1]?.trim() ?? '';
+  if (!token || token.length > 2048) {
+    throw new CitizenAuthError(401, 'MISSING_TOKEN', 'Token Bearer inválido ou ausente.');
+  }
+  return token;
+}
+
+function readBlindNamespace(obj: Record<string, unknown>, field = 'namespace'): BlindIdentifierNamespace {
+  const val = readRequiredString(obj, field, 16);
+  if (val !== 'BI' && val !== 'NIF' && val !== 'PASSPORT') {
+    throw new ApiRequestError(400, 'INVALID_SCHEMA', `Campo '${field}' deve ser BI | NIF | PASSPORT.`);
+  }
+  return val;
+}
+
+function resolveClientIp(req: Request): string {
+  const raw = req.ip || req.socket?.remoteAddress || 'unknown';
+  return String(raw).slice(0, 64);
+}
+
 function runGuarded(
   req: GuardedRequest,
   res: Response,
@@ -687,10 +728,11 @@ function runGuarded(
     readonly permission: Permission;
     readonly purpose: string;
     readonly targetTerritory?: string;
-  }
+  },
+  guardOverride?: ReturnType<typeof createAccessGuard>
 ): Promise<void> {
-  const container = getApiContainer();
-  const middleware = container.accessGuard({
+  const guard = guardOverride ?? getApiContainer().accessGuard;
+  const middleware = guard({
     resource: spec.resource,
     permission: spec.permission,
     purpose: spec.purpose,
@@ -749,7 +791,9 @@ function mapDomainErrorStatus(code: string): number {
     code === 'ATOMIC_COMMIT_UNSUPPORTED' ||
     code === 'ATOMIC_PERSISTENCE_UNSUPPORTED' ||
     code === 'TRUSTED_DOCUMENT_RESOLVER_UNAVAILABLE' ||
-    code === 'SHA256_SUBTLE_UNAVAILABLE'
+    code === 'SHA256_SUBTLE_UNAVAILABLE' ||
+    code === 'CIVIL_LEDGER_HEAD_MISSING' ||
+    code === 'CIVIL_LEDGER_HEAD_CORRUPTED'
   ) {
     return 503;
   }
@@ -758,6 +802,14 @@ function mapDomainErrorStatus(code: string): number {
 
 function sendSanitizedError(res: Response, err: unknown): void {
   if (res.headersSent) return;
+
+  if (err instanceof CitizenAuthError) {
+    if (err.retryAfterSeconds !== undefined) {
+      res.setHeader('Retry-After', String(err.retryAfterSeconds));
+    }
+    res.status(err.status).json({ error: 'AUTH_ERROR', code: err.code });
+    return;
+  }
 
   if (err instanceof ApiRequestError) {
     res.status(err.status).json({ error: 'REQUEST_ERROR', code: err.code });
@@ -807,7 +859,18 @@ function requireJsonPost(req: Request, res: Response, next: NextFunction): void 
   next();
 }
 
-export function createApiApp() {
+export interface CreateApiAppOptions {
+  readonly citizenAuthService?: CitizenAuthService;
+  readonly accessGuard?: ReturnType<typeof createAccessGuard>;
+  readonly outbox?: EventOutboxPort;
+}
+
+export function createApiApp(options?: CreateApiAppOptions) {
+  const getAuthService = (): CitizenAuthService =>
+    options?.citizenAuthService ?? getApiContainer().citizenAuthService;
+  const getOutbox = (): EventOutboxPort =>
+    options?.outbox ?? getApiContainer().outbox;
+
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
@@ -856,6 +919,120 @@ export function createApiApp() {
       uptimeSec: Math.floor(process.uptime()),
       timestamp: new Date().toISOString(),
     });
+  });
+
+  // 0. GET /api/civil/head (consulta apenas sequência e hash persistidos em civil_ledger_meta/head)
+  app.get('/api/civil/head', async (req: GuardedRequest, res: Response) => {
+    try {
+      const rawPurpose = req.query.purpose;
+      if (rawPurpose !== undefined && typeof rawPurpose !== 'string') {
+        throw new ApiRequestError(400, 'INVALID_SCHEMA', 'Parâmetro purpose inválido.');
+      }
+      if (typeof rawPurpose === 'string' && rawPurpose.length > 256) {
+        throw new ApiRequestError(400, 'INVALID_SCHEMA', 'Parâmetro purpose excede limite.');
+      }
+      const purpose =
+        typeof rawPurpose === 'string' ? rawPurpose.trim() : 'CONSULTA_HEAD_LIVRO_CIVIL';
+
+      const rawTerritory = req.query.targetTerritory;
+      if (rawTerritory !== undefined && typeof rawTerritory !== 'string') {
+        throw new ApiRequestError(400, 'INVALID_SCHEMA', 'Parâmetro targetTerritory inválido.');
+      }
+      const trimmedTerritory = typeof rawTerritory === 'string' ? rawTerritory.trim() : undefined;
+      if (trimmedTerritory !== undefined && (!trimmedTerritory || trimmedTerritory.length > 128)) {
+        throw new ApiRequestError(400, 'INVALID_SCHEMA', 'Parâmetro targetTerritory inválido.');
+      }
+
+      await runGuarded(req, res, {
+        resource: 'CITIZEN',
+        permission: 'READ',
+        purpose,
+        targetTerritory: trimmedTerritory,
+      });
+      if (res.headersSent || !req.accessContext) return;
+
+      const container = getApiContainer();
+      const headSnap = await container.db.collection('civil_ledger_meta').doc('head').get();
+
+      if (!headSnap.exists) {
+        const actsProbe = await container.db.collection('civil_acts').limit(1).get();
+        if (!actsProbe.empty) {
+          throw new ApiRequestError(
+            503,
+            'CIVIL_LEDGER_HEAD_MISSING',
+            'Cabeçalho civil_ledger_meta/head ausente apesar de existirem assentos registados.'
+          );
+        }
+        res.status(200).json({
+          lastSequence: 0,
+          lastEntryHash: null,
+        });
+        return;
+      }
+
+      const data = headSnap.data();
+      if (
+        !data ||
+        typeof data.lastSequence !== 'number' ||
+        !Number.isInteger(data.lastSequence) ||
+        data.lastSequence < 0
+      ) {
+        throw new ApiRequestError(
+          503,
+          'CIVIL_LEDGER_HEAD_CORRUPTED',
+          'Cabeçalho civil_ledger_meta/head inválido ou corrompido.'
+        );
+      }
+
+      const rawHash = data.lastHash !== undefined ? data.lastHash : data.lastEntryHash;
+      if (data.lastSequence === 0) {
+        if (
+          rawHash !== undefined &&
+          rawHash !== null &&
+          (typeof rawHash !== 'string' || !/^[a-f0-9]{64}$/i.test(rawHash))
+        ) {
+          throw new ApiRequestError(
+            503,
+            'CIVIL_LEDGER_HEAD_CORRUPTED',
+            'Hash em civil_ledger_meta/head inválido.'
+          );
+        }
+        res.status(200).json({
+          lastSequence: 0,
+          lastEntryHash: typeof rawHash === 'string' ? rawHash : null,
+        });
+        return;
+      }
+
+      if (typeof rawHash !== 'string' || !/^[a-f0-9]{64}$/i.test(rawHash)) {
+        throw new ApiRequestError(
+          503,
+          'CIVIL_LEDGER_HEAD_CORRUPTED',
+          'lastHash ausente ou inválido em civil_ledger_meta/head.'
+        );
+      }
+
+      res.status(200).json({
+        lastSequence: data.lastSequence,
+        lastEntryHash: rawHash,
+      });
+    } catch (err) {
+      sendSanitizedError(res, err);
+    }
+  });
+
+  // 0.B GET /api/auth/session (consulta estado de sessão opaca server-side)
+  app.get('/api/auth/session', async (req: Request, res: Response) => {
+    try {
+      const token = extractAuthBearerToken(req);
+      const verified = await getAuthService().verifyBearerSession(token);
+      res.status(200).json({
+        authenticated: true,
+        ...verified,
+      });
+    } catch (err) {
+      sendSanitizedError(res, err);
+    }
   });
 
   // Strict Content-Type & plain-object validation for all authenticated POST routes
@@ -1675,6 +1852,297 @@ export function createApiApp() {
         idempotentReplay: result.idempotentReplay,
         receipt: result.receipt,
       });
+    } catch (err) {
+      sendSanitizedError(res, err);
+    }
+  });
+
+  // ============================================================================
+  // 9. AUTHENTICATION ROUTES (CITIZEN PIN, WEBAUTHN, RECOVERY & OPERATOR IAM)
+  // ============================================================================
+
+  // 9.1 POST /api/auth/citizen/provision (Explicit provisioning by guarded operator)
+  app.post('/api/auth/citizen/provision', async (req: GuardedRequest, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const purpose = readRequiredString(body, 'purpose', 256);
+      const targetTerritory = readOptionalString(body, 'targetTerritory', 128);
+
+      await runGuarded(
+        req,
+        res,
+        {
+          resource: 'CITIZEN',
+          permission: 'CREATE',
+          purpose,
+          targetTerritory,
+        },
+        options?.accessGuard
+      );
+      if (res.headersSent || !req.accessContext) return;
+
+      const citizenUid = readRequiredString(body, 'citizenUid', 128);
+      const pin = readRequiredString(body, 'pin', 16);
+      const displayName = readOptionalString(body, 'displayName', 256);
+      const identifiers = readIdentifiers(body);
+      if (identifiers.length === 0) {
+        throw new ApiRequestError(400, 'INVALID_SCHEMA', 'identifiers obrigatório.');
+      }
+
+      const result = await getAuthService().provisionCitizenAuth({
+        citizenUid,
+        identifiers,
+        pin,
+        displayName,
+      });
+
+      const evtId = `AUTH-PROV-${randomUUID()}`;
+      await getOutbox().enqueue({
+        id: evtId,
+        aggregateId: result.citizenUid,
+        aggregateType: 'IDENTITY',
+        eventType: 'CITIZEN_AUTH_PROVISIONED',
+        payload: {
+          actorUid: req.accessContext.subject.uid,
+          actorRole: req.accessContext.subject.role,
+          purpose,
+          blindIdHash: result.blindIdHash,
+        },
+        idempotencyKey: evtId,
+        occurredAt: new Date().toISOString(),
+        status: 'pending',
+      });
+
+      res.status(201).json(result);
+    } catch (err) {
+      sendSanitizedError(res, err);
+    }
+  });
+
+  // 9.2 POST /api/auth/citizen/recovery (Guarded operator initiates recovery + invalidates old sessions)
+  app.post('/api/auth/citizen/recovery', async (req: GuardedRequest, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const purpose = readRequiredString(body, 'purpose', 256);
+      const targetTerritory = readOptionalString(body, 'targetTerritory', 128);
+
+      await runGuarded(
+        req,
+        res,
+        {
+          resource: 'CITIZEN',
+          permission: 'APPROVE',
+          purpose,
+          targetTerritory,
+        },
+        options?.accessGuard
+      );
+      if (res.headersSent || !req.accessContext) return;
+
+      const citizenUid = readRequiredString(body, 'citizenUid', 128);
+      const result = await getAuthService().initiateRecovery({ citizenUid });
+
+      const evtId = `AUTH-REC-${randomUUID()}`;
+      await getOutbox().enqueue({
+        id: evtId,
+        aggregateId: citizenUid,
+        aggregateType: 'IDENTITY',
+        eventType: 'CITIZEN_AUTH_RECOVERY_INITIATED',
+        payload: {
+          actorUid: req.accessContext.subject.uid,
+          actorRole: req.accessContext.subject.role,
+          purpose,
+          invalidatedSessionsCount: result.invalidatedSessionsCount,
+        },
+        idempotencyKey: evtId,
+        occurredAt: new Date().toISOString(),
+        status: 'pending',
+      });
+
+      res.status(200).json(result);
+    } catch (err) {
+      sendSanitizedError(res, err);
+    }
+  });
+
+  // 9.3 POST /api/auth/citizen/recovery/confirm (Citizen completes recovery with code + new PIN)
+  app.post('/api/auth/citizen/recovery/confirm', async (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const namespace = readBlindNamespace(body);
+      const identifierValue = readRequiredString(body, 'identifierValue', 128);
+      const recoveryCode = readRequiredString(body, 'recoveryCode', 64);
+      const newPin = readRequiredString(body, 'newPin', 16);
+
+      const result = await getAuthService().confirmRecovery({
+        namespace,
+        identifierValue,
+        recoveryCode,
+        newPin,
+        clientIp: resolveClientIp(req),
+      });
+
+      res.status(200).json(result);
+    } catch (err) {
+      sendSanitizedError(res, err);
+    }
+  });
+
+  // 9.4 POST /api/auth/citizen/login (Async scrypt PIN verification -> opaque 15m Bearer token)
+  app.post('/api/auth/citizen/login', async (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const namespace = readBlindNamespace(body);
+      const identifierValue = readRequiredString(body, 'identifierValue', 128);
+      const pin = readRequiredString(body, 'pin', 16);
+
+      const session = await getAuthService().loginWithPin({
+        namespace,
+        identifierValue,
+        pin,
+        clientIp: resolveClientIp(req),
+      });
+
+      res.status(200).json(session);
+    } catch (err) {
+      sendSanitizedError(res, err);
+    }
+  });
+
+  // 9.5 POST /api/auth/biometric/register/options (Requires active Citizen Bearer session)
+  app.post('/api/auth/biometric/register/options', async (req: Request, res: Response) => {
+    try {
+      const token = extractAuthBearerToken(req);
+      const session = await getAuthService().verifyBearerSession(token);
+      if (session.kind !== 'CITIZEN') {
+        throw new CitizenAuthError(
+          403,
+          'CITIZEN_SESSION_REQUIRED',
+          'Sessão cidadã ativa obrigatória para registo biométrico.'
+        );
+      }
+
+      const result = await getAuthService().generateBiometricRegistrationOptions({
+        citizenUid: session.subjectUid,
+        requestOrigin: req.headers.origin,
+      });
+
+      res.status(200).json(result);
+    } catch (err) {
+      sendSanitizedError(res, err);
+    }
+  });
+
+  // 9.6 POST /api/auth/biometric/register/verify (Requires active Citizen Bearer session)
+  app.post('/api/auth/biometric/register/verify', async (req: Request, res: Response) => {
+    try {
+      const token = extractAuthBearerToken(req);
+      const session = await getAuthService().verifyBearerSession(token);
+      if (session.kind !== 'CITIZEN') {
+        throw new CitizenAuthError(
+          403,
+          'CITIZEN_SESSION_REQUIRED',
+          'Sessão cidadã ativa obrigatória para verificação biométrica.'
+        );
+      }
+
+      const body = req.body as Record<string, unknown>;
+      const challengeId = readRequiredString(body, 'challengeId', 128);
+      const responseObj = readPlainObjectField(body, 'response') as unknown as RegistrationResponseJSON;
+
+      const result = await getAuthService().verifyBiometricRegistration({
+        citizenUid: session.subjectUid,
+        challengeId,
+        response: responseObj,
+      });
+
+      res.status(200).json(result);
+    } catch (err) {
+      sendSanitizedError(res, err);
+    }
+  });
+
+  // 9.7 POST /api/auth/biometric/authenticate/options
+  app.post('/api/auth/biometric/authenticate/options', async (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const namespace = readBlindNamespace(body);
+      const identifierValue = readRequiredString(body, 'identifierValue', 128);
+
+      const result = await getAuthService().generateBiometricAuthenticationOptions({
+        namespace,
+        identifierValue,
+        clientIp: resolveClientIp(req),
+        requestOrigin: req.headers.origin,
+      });
+
+      res.status(200).json(result);
+    } catch (err) {
+      sendSanitizedError(res, err);
+    }
+  });
+
+  // 9.8 POST /api/auth/biometric/authenticate/verify
+  app.post('/api/auth/biometric/authenticate/verify', async (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const challengeId = readRequiredString(body, 'challengeId', 128);
+      const responseObj = readPlainObjectField(body, 'response') as unknown as AuthenticationResponseJSON;
+
+      const session = await getAuthService().verifyBiometricAuthentication({
+        challengeId,
+        response: responseObj,
+        clientIp: resolveClientIp(req),
+      });
+
+      res.status(200).json(session);
+    } catch (err) {
+      sendSanitizedError(res, err);
+    }
+  });
+
+  // 9.9 POST /api/auth/operator/session (Firebase RS256 + AccessGuard -> 60m Operator Session)
+  app.post('/api/auth/operator/session', async (req: GuardedRequest, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const purpose =
+        readOptionalString(body, 'purpose', 256) ?? 'ABERTURA_SESSAO_OPERADOR_MJDH';
+      const targetTerritory = readOptionalString(body, 'targetTerritory', 128);
+
+      await runGuarded(
+        req,
+        res,
+        {
+          resource: 'PROCESS',
+          permission: 'READ',
+          purpose,
+          targetTerritory,
+        },
+        options?.accessGuard
+      );
+      if (res.headersSent || !req.accessContext) return;
+
+      const session = await getAuthService().createOperatorSession({
+        uid: req.accessContext.subject.uid,
+        role: req.accessContext.subject.role,
+        organization: req.accessContext.subject.organization,
+        territories: req.accessContext.subject.territories,
+        mfaVerified: req.accessContext.subject.mfaVerified,
+        authTimeSec: req.accessContext.session.authTimeSec,
+      });
+
+      res.status(201).json(session);
+    } catch (err) {
+      sendSanitizedError(res, err);
+    }
+  });
+
+  // 9.10 POST /api/auth/logout (Immediate revocation of Citizen or Operator opaque Bearer session)
+  app.post('/api/auth/logout', async (req: Request, res: Response) => {
+    try {
+      const token = extractAuthBearerToken(req);
+      const result = await getAuthService().revokeBearerSession(token);
+      res.status(200).json(result);
     } catch (err) {
       sendSanitizedError(res, err);
     }

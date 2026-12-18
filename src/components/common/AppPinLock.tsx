@@ -1,269 +1,619 @@
-import React, { useRef, useState } from 'react';
+import React, { useState } from 'react';
 import { Citizen } from '../../types/identity';
-import { Lock, Fingerprint, Delete } from 'lucide-react';
 import {
-  unlockCitizen,
-  requestAdminAuthentication
+  Eye,
+  EyeOff,
+  Fingerprint,
+  Globe,
+  IdCard,
+  KeyRound,
+  Lock,
+  LogIn,
+  Scale,
+  ShieldCheck,
+  UserRound,
+  Users,
+} from 'lucide-react';
+import angolaLoginBackdrop from '../../assets/images/angola_login_backdrop_1797633015219.jpg';
+import { SilaLogo } from './SilaLogo';
+import {
+  LOGIN_TRANSLATIONS,
+  translateAuthErrorCode,
+  type LoginLocale,
+} from '../../i18n/loginTranslations';
+import {
+  applyVerifiedCitizenSession,
+  applyVerifiedOperatorSession,
 } from '../../services/accessControlService';
+import {
+  isWebAuthnBrowserSupported,
+  silaApiClient,
+  SilaApiError,
+} from '../../lib/sila-api-client';
+import type { BlindIdentifierNamespace } from '../../core/domain/identity';
 
 interface AppPinLockProps {
   citizen: Citizen;
+  initialMode?: 'CITIZEN' | 'OPERATOR';
   onUnlockCitizen: () => void;
   onUnlockAdmin?: () => void;
 }
 
+type InvalidField = 'identifier' | 'pin' | 'operatorToken' | null;
+
 export const AppPinLock: React.FC<AppPinLockProps> = ({
   citizen,
+  initialMode = 'CITIZEN',
   onUnlockCitizen,
-  onUnlockAdmin
+  onUnlockAdmin,
 }) => {
-  const inputRef = useRef<HTMLInputElement>(null);
-
-  // Input buffer strictly for device keyboard acquisition
-  const [inputBuffer, setInputBuffer] = useState<string>('');
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [shake, setShake] = useState<boolean>(false);
+  const [locale, setLocale] = useState<LoginLocale>('PT');
+  const [authMode, setAuthMode] = useState<'CITIZEN' | 'OPERATOR'>(initialMode);
+  const [namespace, setNamespace] = useState<BlindIdentifierNamespace>('BI');
+  const [identifierValue, setIdentifierValue] = useState<string>('');
+  const [pin, setPin] = useState<string>('');
+  const [showPin, setShowPin] = useState<boolean>(false);
+  const [operatorToken, setOperatorToken] = useState<string>('');
+  const [showOperatorToken, setShowOperatorToken] = useState<boolean>(false);
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [biometricScanning, setBiometricScanning] = useState<boolean>(false);
-  const [isSuccess, setIsSuccess] = useState<boolean>(false);
-  const [successLabel, setSuccessLabel] = useState<string>('Autenticado com Sucesso');
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [invalidField, setInvalidField] = useState<InvalidField>(null);
+  const [successLabel, setSuccessLabel] = useState<string | null>(null);
+  const [backdropFailed, setBackdropFailed] = useState<boolean>(false);
 
-  // Maximum buffer limit for security
-  const MAX_BUFFER_LENGTH = 8;
+  const t = LOGIN_TRANSLATIONS[locale];
 
-  /**
-   * NATIVE DEVICE KEYBOARD HANDLER:
-   * Accepts exclusively '0'-'9', '*', '#'
-   * Pure input acquisition without embedded authorization logic
-   */
-  const handleNativeInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (isSuccess) return;
-    const sanitized = e.target.value.replace(/[^0-9*#]/g, '').slice(0, MAX_BUFFER_LENGTH);
+  const clearFeedback = () => {
     setErrorMsg(null);
-    const isGrowing = sanitized.length > inputBuffer.length;
-    setInputBuffer(sanitized);
+    setInvalidField(null);
+    setSuccessLabel(null);
+  };
 
-    if (isGrowing) {
-      evaluateInputSequence(sanitized);
+  const mapAuthError = (err: unknown): string => {
+    if (err instanceof SilaApiError) {
+      return translateAuthErrorCode(t, err.code);
+    }
+    return t.apiErrors.fallbackGeneric;
+  };
+
+  const handleCitizenPinSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isSubmitting || biometricScanning) return;
+
+    const cleanId = identifierValue.trim();
+    const cleanPin = pin.trim();
+    if (!cleanId) {
+      setInvalidField('identifier');
+      setErrorMsg(t.validationMissingIdentifier);
+      return;
+    }
+    if (!/^\d{4,8}$/.test(cleanPin)) {
+      setInvalidField('pin');
+      setErrorMsg(t.validationInvalidPin);
+      return;
+    }
+
+    clearFeedback();
+    setIsSubmitting(true);
+    try {
+      const session = await silaApiClient.loginCitizenWithPin({
+        namespace,
+        identifierValue: cleanId,
+        pin: cleanPin,
+      });
+      applyVerifiedCitizenSession({
+        citizenUid: session.citizen.citizenUid,
+        maskedIdentifier: session.citizen.maskedIdentifier,
+        authMethod: 'PIN',
+      });
+      setPin('');
+      setSuccessLabel(t.successCitizenSession);
+      onUnlockCitizen();
+    } catch (err) {
+      setErrorMsg(mapAuthError(err));
+      setPin('');
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
-  const handleBackspace = () => {
-    if (inputBuffer.length > 0 && !isSuccess) {
-      setErrorMsg(null);
-      setInputBuffer(inputBuffer.slice(0, -1));
-      inputRef.current?.focus();
+  const handleBiometricAuth = async () => {
+    if (biometricScanning || isSubmitting) return;
+    if (!isWebAuthnBrowserSupported()) {
+      setInvalidField(null);
+      setErrorMsg(t.validationWebAuthnUnsupported);
+      return;
     }
-  };
-
-  const handleClear = () => {
-    if (!isSuccess) {
-      setErrorMsg(null);
-      setInputBuffer('');
-      inputRef.current?.focus();
-    }
-  };
-
-  /**
-   * Delegates all authentication evaluation to the Access Control Service
-   * The UI never grants ADMIN or elevation by itself.
-   */
-  const evaluateInputSequence = (sequence: string) => {
-    // 1. Institutional sequence invocation check via Access Control Service
-    if (sequence.startsWith('*') && sequence.endsWith('#') && sequence.length >= 6) {
-      const authResult = requestAdminAuthentication({ secretSequence: sequence });
-      if (authResult.success) {
-        setIsSuccess(true);
-        setSuccessLabel('Sessão Administrativa MJDH Iniciada');
-        setTimeout(() => {
-          setInputBuffer('');
-          if (onUnlockAdmin) {
-            onUnlockAdmin();
-          } else {
-            onUnlockCitizen();
-          }
-        }, 500);
-        return;
-      } else {
-        triggerError('Código ou credencial institucional inválida.');
-        return;
-      }
+    const cleanId = identifierValue.trim();
+    if (!cleanId) {
+      setInvalidField('identifier');
+      setErrorMsg(t.validationMissingBiometricIdentifier);
+      return;
     }
 
-    // 2. Standard Citizen PIN length trigger (5 or 6 digits)
-    if (sequence.length >= 5 && !sequence.includes('*') && !sequence.includes('#')) {
-      const unlocked = unlockCitizen(sequence, citizen.biNumber);
-      if (unlocked) {
-        setIsSuccess(true);
-        setSuccessLabel('Identidade do Cidadão Desbloqueada');
-        setTimeout(() => {
-          setInputBuffer('');
-          onUnlockCitizen();
-        }, 450);
-      } else if (sequence.length >= 6) {
-        triggerError('PIN incorreto. Tente novamente.');
-      }
-    }
-  };
-
-  const triggerError = (msg: string) => {
-    setErrorMsg(msg);
-    setShake(true);
-    setTimeout(() => {
-      setShake(false);
-      setInputBuffer('');
-      inputRef.current?.focus();
-    }, 600);
-  };
-
-  const handleBiometricAuth = () => {
+    clearFeedback();
     setBiometricScanning(true);
-    setTimeout(() => {
+    try {
+      const session = await silaApiClient.authenticateCitizenWithWebAuthn({
+        namespace,
+        identifierValue: cleanId,
+      });
+      applyVerifiedCitizenSession({
+        citizenUid: session.citizen.citizenUid,
+        maskedIdentifier: session.citizen.maskedIdentifier,
+        authMethod: 'BIOMETRIC',
+      });
+      setSuccessLabel(t.successBiometricSession);
+      onUnlockCitizen();
+    } catch (err) {
+      setErrorMsg(mapAuthError(err));
+    } finally {
       setBiometricScanning(false);
-      const unlocked = unlockCitizen('BIOMETRIC_OK', citizen.biNumber);
-      if (unlocked) {
-        setIsSuccess(true);
-        setSuccessLabel('Biometria Validada');
-        setTimeout(() => {
-          setInputBuffer('');
-          onUnlockCitizen();
-        }, 450);
-      }
-    }, 600);
+    }
   };
+
+  const handleOperatorSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isSubmitting || biometricScanning) return;
+
+    const cleanToken = operatorToken.trim();
+    if (!cleanToken) {
+      setInvalidField('operatorToken');
+      setErrorMsg(t.validationMissingOperatorToken);
+      return;
+    }
+
+    clearFeedback();
+    setIsSubmitting(true);
+    try {
+      const session = await silaApiClient.createOperatorSession({
+        firebaseBearerToken: cleanToken,
+        purpose: 'ABERTURA_SESSAO_OPERADOR_MJDH',
+      });
+      applyVerifiedOperatorSession({
+        uid: session.operator.uid,
+        role: session.operator.role,
+        organization: session.operator.organization,
+        territories: session.operator.territories,
+        mfaVerified: session.operator.mfaVerified,
+        authTimeSec: session.operator.authTimeSec,
+        expiresAt: session.expiresAt,
+      });
+      setOperatorToken('');
+      setSuccessLabel(t.successOperatorSession);
+      if (onUnlockAdmin) {
+        onUnlockAdmin();
+      } else {
+        onUnlockCitizen();
+      }
+    } catch (err) {
+      setErrorMsg(mapAuthError(err));
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const inputBaseClass =
+    'w-full min-h-[46px] pl-10 pr-3 py-2.5 rounded-xl bg-[#07090d]/88 border text-sm text-white placeholder:text-neutral-400 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/90';
 
   return (
-    <div className="fixed inset-0 z-[100] flex flex-col items-center justify-between p-4 bg-[#07080a] text-white select-none overflow-y-auto animate-in fade-in duration-300 font-mono">
-
-      {/* CENTER CONTENT: Citizen Profile & Device PIN Entry */}
-      <div className="relative z-10 w-full max-w-xs my-auto py-2 flex flex-col items-center text-center space-y-4">
-        
-        {/* User Avatar */}
-        <div className="flex flex-col items-center space-y-1.5">
-          <div className="relative w-16 h-16 rounded-full p-0.5 bg-gradient-to-tr from-amber-500 via-amber-400/40 to-emerald-500/50 shadow-[0_0_20px_rgba(245,158,11,0.2)]">
-            <img
-              src={citizen.photoUrl}
-              alt={citizen.fullName}
-              className="w-full h-full object-cover rounded-full bg-neutral-900 border border-neutral-800"
-            />
-            <div className="absolute bottom-0 right-0 p-1 bg-amber-500 text-neutral-950 rounded-full shadow">
-              <Lock className="w-3 h-3" />
-            </div>
-          </div>
-
-          <div>
-            <h2 className="text-sm font-bold text-white uppercase tracking-tight truncate max-w-[240px]">
-              {citizen.fullName}
-            </h2>
-            <p className="text-[10px] text-amber-400 font-bold tracking-wider">
-              IDENTIDADE DIGITAL ANGOLANA
-            </p>
-          </div>
-        </div>
-
-        {/* DEVICE KEYBOARD PIN INPUT */}
-        <div className="w-full space-y-3 flex flex-col items-center">
-          
-          {/* Status Feedback */}
-          <div className="min-h-[22px]">
-            {isSuccess ? (
-              <p className="text-xs text-emerald-400 font-bold tracking-tight">
-                ✓ {successLabel}
-              </p>
-            ) : errorMsg ? (
-              <p className="text-xs text-rose-400 font-bold animate-pulse">
-                {errorMsg}
-              </p>
-            ) : (
-              <p className="text-xs text-neutral-400">
-                Introduza o PIN de acesso
-              </p>
-            )}
-          </div>
-
-          {/* BUFFER DISPLAY SLOTS (6 square indicators + native device keyboard input) */}
-          <div
-            onClick={() => inputRef.current?.focus()}
-            className={`relative flex items-center justify-center gap-2.5 py-2 px-4 cursor-text ${shake ? 'animate-shake' : ''}`}
-          >
-            <input
-              ref={inputRef}
-              type="tel"
-              inputMode="tel"
-              autoComplete="off"
-              autoFocus
-              aria-label="PIN de acesso"
-              value={inputBuffer}
-              onChange={handleNativeInputChange}
-              maxLength={MAX_BUFFER_LENGTH}
-              className="absolute inset-0 w-full h-full opacity-0 cursor-text"
-            />
-            {Array.from({ length: 6 }).map((_, idx) => {
-              const char = inputBuffer[idx];
-              const isFilled = idx < inputBuffer.length;
-              const isSymbol = char === '*' || char === '#';
-
-              return (
-                <div
-                  key={idx}
-                  className={`w-4 h-4 rounded-[3px] border flex items-center justify-center text-[10px] font-bold transition-all duration-200 pointer-events-none ${
-                    isSuccess
-                      ? 'bg-emerald-400 border-emerald-400 shadow-[0_0_10px_#10b981] scale-110'
-                      : isFilled
-                      ? isSymbol
-                        ? 'bg-purple-500 border-purple-400 text-white shadow-[0_0_8px_#a855f7] scale-110'
-                        : 'bg-amber-400 border-amber-400 shadow-[0_0_8px_#f59e0b] scale-110'
-                      : 'bg-neutral-900 border-neutral-700/80'
-                  }`}
-                >
-                  {isSymbol ? char : ''}
-                </div>
-              );
-            })}
-          </div>
-
-          {/* CONTROLS BAR: BIOMETRICS, CLEAR, BACKSPACE */}
-          <div className="w-full max-w-[260px] flex items-center justify-between px-2 pt-1">
-            <button
-              type="button"
-              onClick={handleBiometricAuth}
-              className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 text-[10px] text-amber-400 font-bold transition-colors"
-              title="Autenticação Biométrica"
-            >
-              <Fingerprint className={`w-3.5 h-3.5 ${biometricScanning ? 'animate-pulse text-emerald-400' : ''}`} />
-              <span>BIOMETRIA</span>
-            </button>
-
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={handleClear}
-                disabled={inputBuffer.length === 0}
-                className="px-2 py-1 rounded-lg bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 text-[10px] text-neutral-400 hover:text-white font-bold transition-colors disabled:opacity-30"
-                title="Limpar sequência"
-              >
-                LIMPAR
-              </button>
-              <button
-                type="button"
-                onClick={handleBackspace}
-                disabled={inputBuffer.length === 0}
-                className="p-1 rounded-lg bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 text-neutral-400 hover:text-white transition-colors disabled:opacity-30"
-                title="Apagar último dígito"
-              >
-                <Delete className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
-        </div>
+    <div
+      data-citizen-jurisdiction={citizen.nationality}
+      className="fixed inset-0 z-[100] bg-[#06070a] text-white overflow-y-auto overflow-x-hidden font-sans"
+    >
+      {/* Clean scenic backdrop without embedded mockup card/text */}
+      <div className="fixed inset-0 pointer-events-none select-none overflow-hidden" aria-hidden="true">
+        {!backdropFailed ? (
+          <img
+            src={angolaLoginBackdrop}
+            alt={t.backdropLabel}
+            onError={() => setBackdropFailed(true)}
+            className="w-full h-full sila-login-backdrop-img"
+          />
+        ) : (
+          <div className="w-full h-full bg-[radial-gradient(circle_at_25%_25%,rgba(180,120,24,0.22),transparent_55%),radial-gradient(circle_at_80%_70%,rgba(217,155,38,0.18),transparent_50%),linear-gradient(180deg,#08090d_0%,#050608_100%)]" />
+        )}
+        <div className="absolute inset-0 sila-login-scrim" />
       </div>
 
-      {/* FOOTER: Security Enclave Indicator */}
-      <div className="relative z-10 w-full max-w-xs flex items-center justify-between text-[10px] text-neutral-500 pt-2 border-t border-neutral-900">
-        <div className="flex items-center gap-1.5">
-          <Lock className="w-3 h-3 text-emerald-500" />
-          <span>SESSÃO PROTEGIDA GOV.AO</span>
-        </div>
-        <span>SILA ID v2.4</span>
+      <div className="relative z-10 min-h-dvh flex flex-col justify-between px-4 sm:px-6 lg:px-10 py-4 sm:py-6 gap-5">
+        {/* Top institutional crest & PT/EN/FR selector */}
+        <header className="w-full max-w-7xl mx-auto flex flex-col sm:grid sm:grid-cols-[1fr_auto_1fr] items-center sm:items-start gap-3 sm:gap-4">
+          <div className="hidden sm:block" aria-hidden="true" />
+
+          <div className="order-2 sm:order-none flex flex-col items-center text-center">
+            <SilaLogo
+              size="lg"
+              showSubtitle={false}
+              className="justify-center [&_span]:text-amber-300"
+            />
+            <p className="mt-2 text-xs sm:text-sm font-extrabold tracking-[0.28em] text-amber-400 uppercase">
+              {t.headerCountry}
+            </p>
+            <p className="mt-0.5 text-sm sm:text-lg font-extrabold tracking-[0.14em] sm:tracking-[0.18em] text-white uppercase drop-shadow-sm">
+              {t.headerPlatformTitle}
+            </p>
+            <p className="mt-1 text-[10px] sm:text-[11px] font-medium tracking-[0.14em] text-neutral-200 uppercase max-w-[34rem]">
+              {t.headerTagline}
+            </p>
+          </div>
+
+          <div className="order-1 sm:order-none self-end sm:justify-self-end">
+            <div className="relative inline-flex items-center rounded-xl bg-[#0b0d12]/88 backdrop-blur-md border border-amber-400/35 hover:border-amber-400/65 transition-colors">
+              <Globe
+                className="w-4 h-4 text-amber-400 ml-3 pointer-events-none shrink-0"
+                aria-hidden="true"
+              />
+              <select
+                aria-label={t.languageSelectorAria}
+                value={locale}
+                onChange={(e) => {
+                  const next = e.target.value as LoginLocale;
+                  setLocale(next);
+                  clearFeedback();
+                }}
+                className="min-h-[44px] bg-transparent text-xs font-bold tracking-wider text-white pl-2 pr-7 py-2 rounded-xl appearance-none cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+              >
+                <option value="PT" className="bg-[#0c0e13] text-white">
+                  PT — Português
+                </option>
+                <option value="EN" className="bg-[#0c0e13] text-white">
+                  EN — English
+                </option>
+                <option value="FR" className="bg-[#0c0e13] text-white">
+                  FR — Français
+                </option>
+              </select>
+              <span
+                className="pointer-events-none absolute right-2.5 text-[10px] text-amber-300"
+                aria-hidden="true"
+              >
+                ▾
+              </span>
+            </div>
+          </div>
+        </header>
+
+        {/* Central smoked-glass authentication card */}
+        <main className="flex-1 flex items-center justify-center py-2 sm:py-4">
+          <section
+            aria-labelledby="sila-login-card-title"
+            className="relative w-full max-w-[430px] mt-6 sm:mt-4 rounded-[24px] bg-[#0b0d12]/86 backdrop-blur-xl border border-amber-400/40 shadow-[0_24px_80px_rgba(0,0,0,0.88)] px-5 sm:px-7 pt-10 pb-6"
+          >
+            {/* Top centered metallic-gold circular badge */}
+            <div
+              className="absolute -top-7 left-1/2 -translate-x-1/2 w-14 h-14 rounded-full bg-gradient-to-b from-amber-300/30 via-[#171209] to-[#0b0d12] border border-amber-400/65 shadow-[0_0_24px_rgba(245,158,11,0.35)] flex items-center justify-center text-amber-300"
+              aria-hidden="true"
+            >
+              {authMode === 'CITIZEN' ? (
+                <UserRound className="w-6 h-6" />
+              ) : (
+                <ShieldCheck className="w-6 h-6" />
+              )}
+            </div>
+
+            {/* Citizen vs Operator switcher */}
+            <div
+              role="group"
+              aria-label={t.modeSwitcherAria}
+              className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-black/55 border border-white/10 mb-5"
+            >
+              <button
+                type="button"
+                aria-pressed={authMode === 'CITIZEN'}
+                onClick={() => {
+                  setAuthMode('CITIZEN');
+                  clearFeedback();
+                }}
+                className={`min-h-[44px] px-3 rounded-lg text-xs sm:text-sm font-semibold whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+                  authMode === 'CITIZEN'
+                    ? 'bg-gradient-to-r from-[#d4972a] to-[#eab34a] text-[#090a0d] shadow-sm'
+                    : 'text-neutral-200 hover:text-white hover:bg-white/5'
+                }`}
+              >
+                {t.modeCitizen}
+              </button>
+              <button
+                type="button"
+                aria-pressed={authMode === 'OPERATOR'}
+                onClick={() => {
+                  setAuthMode('OPERATOR');
+                  clearFeedback();
+                }}
+                className={`min-h-[44px] px-3 rounded-lg text-xs sm:text-sm font-semibold whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+                  authMode === 'OPERATOR'
+                    ? 'bg-gradient-to-r from-[#d4972a] to-[#eab34a] text-[#090a0d] shadow-sm'
+                    : 'text-neutral-200 hover:text-white hover:bg-white/5'
+                }`}
+              >
+                {t.modeOperator}
+              </button>
+            </div>
+
+            <div className="text-center mb-5">
+              <h1
+                id="sila-login-card-title"
+                className="text-xl sm:text-[22px] font-bold tracking-tight text-white"
+              >
+                {authMode === 'CITIZEN' ? t.citizenCardTitle : t.operatorCardTitle}
+              </h1>
+              <p className="mt-1 text-xs sm:text-[13px] text-neutral-300 leading-relaxed">
+                {authMode === 'CITIZEN' ? t.citizenCardSubtitle : t.operatorCardSubtitle}
+              </p>
+            </div>
+
+            {/* Live region for status and validation errors */}
+            <div aria-live="polite" className="space-y-2 mb-4 empty:hidden">
+              {successLabel && (
+                <div
+                  role="status"
+                  className="p-3 rounded-xl bg-emerald-950/75 border border-emerald-400/50 text-xs text-emerald-200 font-semibold"
+                >
+                  {successLabel}
+                </div>
+              )}
+
+              {errorMsg && (
+                <div
+                  id="sila-login-error"
+                  role="alert"
+                  className="p-3 rounded-xl bg-rose-950/80 border border-rose-400/55 text-xs text-rose-100 leading-relaxed"
+                >
+                  {errorMsg}
+                </div>
+              )}
+            </div>
+
+            {authMode === 'CITIZEN' ? (
+              <form onSubmit={handleCitizenPinSubmit} noValidate className="space-y-3.5">
+                <div className="space-y-1.5">
+                  <span className="block text-[11px] font-semibold uppercase tracking-wider text-neutral-300">
+                    {t.documentTypeLabel}
+                  </span>
+                  <div
+                    role="group"
+                    aria-label={t.documentTypeLabel}
+                    className="grid grid-cols-3 gap-1.5"
+                  >
+                    {(['BI', 'NIF', 'PASSPORT'] as const).map((ns) => (
+                      <button
+                        key={ns}
+                        type="button"
+                        aria-pressed={namespace === ns}
+                        onClick={() => {
+                          setNamespace(ns);
+                          clearFeedback();
+                        }}
+                        className={`min-h-[44px] px-2 rounded-xl border text-xs font-bold tracking-wide transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+                          namespace === ns
+                            ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                            : 'bg-[#07090d]/80 border-white/15 text-neutral-300 hover:text-white hover:border-white/30'
+                        }`}
+                      >
+                        {t.namespaces[ns]}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="sila-citizen-identifier"
+                    className="block text-xs font-semibold text-neutral-200"
+                  >
+                    {t.identifierLabels[namespace]}
+                  </label>
+                  <div className="relative">
+                    <IdCard
+                      className="w-4 h-4 text-neutral-300 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                      aria-hidden="true"
+                    />
+                    <input
+                      id="sila-citizen-identifier"
+                      name="identifierValue"
+                      type="text"
+                      autoComplete="username"
+                      value={identifierValue}
+                      onChange={(e) => {
+                        setIdentifierValue(e.target.value);
+                        if (invalidField === 'identifier') {
+                          setInvalidField(null);
+                          setErrorMsg(null);
+                        }
+                      }}
+                      aria-invalid={invalidField === 'identifier'}
+                      aria-describedby={errorMsg ? 'sila-login-error' : undefined}
+                      placeholder={t.identifierPlaceholders[namespace]}
+                      className={`${inputBaseClass} ${
+                        invalidField === 'identifier'
+                          ? 'border-rose-400/80'
+                          : 'border-white/20 hover:border-white/35'
+                      }`}
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="sila-citizen-pin"
+                    className="block text-xs font-semibold text-neutral-200"
+                  >
+                    {t.pinLabel}
+                  </label>
+                  <div className="relative">
+                    <Lock
+                      className="w-4 h-4 text-neutral-300 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                      aria-hidden="true"
+                    />
+                    <input
+                      id="sila-citizen-pin"
+                      name="pin"
+                      type={showPin ? 'text' : 'password'}
+                      inputMode="numeric"
+                      autoComplete="current-password"
+                      maxLength={8}
+                      value={pin}
+                      onChange={(e) => {
+                        setPin(e.target.value.replace(/\D/g, '').slice(0, 8));
+                        if (invalidField === 'pin') {
+                          setInvalidField(null);
+                          setErrorMsg(null);
+                        }
+                      }}
+                      aria-invalid={invalidField === 'pin'}
+                      aria-describedby={errorMsg ? 'sila-login-error' : undefined}
+                      placeholder={t.pinPlaceholder}
+                      className={`${inputBaseClass} pr-12 ${
+                        invalidField === 'pin'
+                          ? 'border-rose-400/80'
+                          : 'border-white/20 hover:border-white/35'
+                      }`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPin((prev) => !prev)}
+                      aria-pressed={showPin}
+                      aria-label={showPin ? t.hidePinAria : t.showPinAria}
+                      className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-neutral-300 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                    >
+                      {showPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isSubmitting || biometricScanning}
+                  className="w-full min-h-[48px] px-4 rounded-xl bg-gradient-to-r from-[#d4972a] via-[#eab34a] to-[#c9871d] hover:from-[#e0a435] hover:to-[#d79628] text-[#090a0d] font-bold text-sm flex items-center justify-center gap-2 shadow-[0_10px_28px_rgba(212,151,42,0.28)] transition-colors disabled:opacity-55 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300 focus-visible:ring-offset-2 focus-visible:ring-offset-[#0b0d12]"
+                >
+                  <LogIn className="w-4 h-4" aria-hidden="true" />
+                  <span>{isSubmitting ? t.citizenSubmitLoading : t.citizenSubmitIdle}</span>
+                </button>
+
+                <div className="flex items-center gap-3 py-0.5" aria-hidden="true">
+                  <span className="h-px flex-1 bg-white/15" />
+                  <span className="text-xs font-medium text-neutral-300">{t.dividerOr}</span>
+                  <span className="h-px flex-1 bg-white/15" />
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleBiometricAuth}
+                  disabled={biometricScanning || isSubmitting}
+                  className="w-full min-h-[48px] px-4 rounded-xl border border-white/25 bg-black/45 hover:bg-black/65 hover:border-amber-400/60 text-white font-semibold text-sm flex items-center justify-center gap-2.5 transition-colors disabled:opacity-55 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                >
+                  <Fingerprint className="w-5 h-5 text-amber-300 shrink-0" aria-hidden="true" />
+                  <span>{biometricScanning ? t.biometricLoading : t.biometricIdle}</span>
+                </button>
+              </form>
+            ) : (
+              <form onSubmit={handleOperatorSubmit} noValidate className="space-y-4">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="sila-operator-token"
+                    className="block text-xs font-semibold text-neutral-200"
+                  >
+                    {t.operatorTokenLabel}
+                  </label>
+                  <div className="relative">
+                    <KeyRound
+                      className="w-4 h-4 text-neutral-300 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                      aria-hidden="true"
+                    />
+                    <input
+                      id="sila-operator-token"
+                      name="operatorToken"
+                      type={showOperatorToken ? 'text' : 'password'}
+                      autoComplete="off"
+                      value={operatorToken}
+                      onChange={(e) => {
+                        setOperatorToken(e.target.value);
+                        if (invalidField === 'operatorToken') {
+                          setInvalidField(null);
+                          setErrorMsg(null);
+                        }
+                      }}
+                      aria-invalid={invalidField === 'operatorToken'}
+                      aria-describedby={errorMsg ? 'sila-login-error' : undefined}
+                      placeholder={t.operatorTokenPlaceholder}
+                      className={`${inputBaseClass} pr-12 ${
+                        invalidField === 'operatorToken'
+                          ? 'border-rose-400/80'
+                          : 'border-white/20 hover:border-white/35'
+                      }`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowOperatorToken((prev) => !prev)}
+                      aria-pressed={showOperatorToken}
+                      aria-label={
+                        showOperatorToken ? t.hideOperatorTokenAria : t.showOperatorTokenAria
+                      }
+                      className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-neutral-300 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                    >
+                      {showOperatorToken ? (
+                        <EyeOff className="w-4 h-4" />
+                      ) : (
+                        <Eye className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isSubmitting || biometricScanning}
+                  className="w-full min-h-[48px] px-4 rounded-xl bg-gradient-to-r from-[#d4972a] via-[#eab34a] to-[#c9871d] hover:from-[#e0a435] hover:to-[#d79628] text-[#090a0d] font-bold text-sm flex items-center justify-center gap-2 shadow-[0_10px_28px_rgba(212,151,42,0.28)] transition-colors disabled:opacity-55 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300 focus-visible:ring-offset-2 focus-visible:ring-offset-[#0b0d12]"
+                >
+                  <ShieldCheck className="w-4 h-4" aria-hidden="true" />
+                  <span>{isSubmitting ? t.operatorSubmitLoading : t.operatorSubmitIdle}</span>
+                </button>
+              </form>
+            )}
+
+            <p className="mt-4 pt-3 border-t border-white/10 text-center text-[11px] font-medium tracking-wider uppercase text-neutral-300">
+              {t.sessionVerifiedBadge}
+            </p>
+          </section>
+        </main>
+
+        {/* Bottom institutional 3 pillars & Angola Digital signature */}
+        <footer className="w-full max-w-7xl mx-auto flex flex-col lg:grid lg:grid-cols-[1fr_auto_1fr] items-center lg:items-end gap-4 pb-1">
+          <div className="hidden lg:block" aria-hidden="true" />
+
+          <div
+            role="region"
+            aria-label={t.footerPillarsAria}
+            className="w-full sm:w-auto rounded-2xl bg-[#0b0d12]/78 backdrop-blur-md border border-amber-400/25 px-4 sm:px-6 py-3 grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-0 sm:divide-x sm:divide-amber-400/20"
+          >
+            <div className="flex sm:flex-col items-center justify-center gap-2 sm:gap-1.5 sm:px-5 text-center">
+              <ShieldCheck className="w-5 h-5 text-amber-400 shrink-0" aria-hidden="true" />
+              <span className="text-xs font-medium text-neutral-100 whitespace-nowrap">
+                {t.pillarSecurity}
+              </span>
+            </div>
+            <div className="flex sm:flex-col items-center justify-center gap-2 sm:gap-1.5 sm:px-5 text-center">
+              <Scale className="w-5 h-5 text-amber-400 shrink-0" aria-hidden="true" />
+              <span className="text-xs font-medium text-neutral-100 whitespace-nowrap">
+                {t.pillarStateServices}
+              </span>
+            </div>
+            <div className="flex sm:flex-col items-center justify-center gap-2 sm:gap-1.5 sm:px-5 text-center">
+              <Users className="w-5 h-5 text-amber-400 shrink-0" aria-hidden="true" />
+              <span className="text-xs font-medium text-neutral-100 whitespace-nowrap">
+                {t.pillarDigitalCitizenship}
+              </span>
+            </div>
+          </div>
+
+          <div className="lg:justify-self-end text-center lg:text-right">
+            <p className="text-sm sm:text-base font-extrabold text-amber-400 leading-tight">
+              {t.signatureBrand}
+            </p>
+            <p className="text-xs text-neutral-200 mt-0.5">{t.signatureTagline}</p>
+          </div>
+        </footer>
       </div>
     </div>
   );

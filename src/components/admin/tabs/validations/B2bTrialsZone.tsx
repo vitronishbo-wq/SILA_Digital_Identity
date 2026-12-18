@@ -21,10 +21,19 @@ import {
   setApiAuthToken,
   silaApiClient,
   SilaApiError,
+  type CivilLedgerHeadResponse,
   type CreateB2bEkycSessionResponse,
   type SignB2bContractEvidenceResponse,
 } from '../../../../lib/sila-api-client';
-import type { DigitalIdQrPayload } from '../../../../core/application/identity-credential-issuer';
+import type {
+  DigitalIdQrPayload,
+  SignedIdentityRevocationList,
+  VerifyDigitalIdOfflineResult,
+} from '../../../../core/application/identity-credential-issuer';
+import {
+  buildTrustedKeysMap,
+  verifyDigitalIdCredentialBrowserOffline,
+} from '../../../../core/crypto/web-crypto-verifier';
 
 const MAX_DOCUMENT_BYTES = 128 * 1024;
 const PROBE_TIMEOUT_MS = 65_000;
@@ -69,6 +78,54 @@ interface B2bTrialsZoneProps {
   readonly tokenInMemory: string;
   readonly onTokenInMemoryChange: (nextToken: string) => void;
   readonly latestIssuedQrPayload?: DigitalIdQrPayload | null;
+}
+
+type ChainStepId =
+  | 'HEAD'
+  | 'BIRTH'
+  | 'CERTIFICATE'
+  | 'PROVISION'
+  | 'ACTIVATE'
+  | 'ISSUE_CREDENTIAL'
+  | 'VERIFY_OFFLINE';
+
+type ChainStepStatus = 'PENDING' | 'RUNNING' | 'OK' | 'FAILED' | 'HALTED';
+
+interface ChainStepResult {
+  readonly stepId: ChainStepId;
+  readonly label: string;
+  readonly status: ChainStepStatus;
+  readonly httpStatus: number | null;
+  readonly errorCode: string | null;
+  readonly warningNotice?: string | null;
+  readonly sanitizedJson: unknown;
+}
+
+const CHAIN_STEPS_TEMPLATE: ReadonlyArray<{ readonly stepId: ChainStepId; readonly label: string }> = [
+  { stepId: 'HEAD', label: '5.1 HEAD (GET /api/civil/head)' },
+  { stepId: 'BIRTH', label: '5.2 BIRTH (POST /api/civil/acts)' },
+  { stepId: 'CERTIFICATE', label: '5.3 CERTIFICATE (POST /api/civil/certificates)' },
+  { stepId: 'PROVISION', label: '5.4 PROVISION (POST /api/identity/lifecycle)' },
+  { stepId: 'ACTIVATE', label: '5.5 ACTIVATE (POST /api/identity/lifecycle)' },
+  { stepId: 'ISSUE_CREDENTIAL', label: '5.6 ISSUE CREDENTIAL (POST /api/credentials/issue)' },
+  { stepId: 'VERIFY_OFFLINE', label: '5.7 VERIFY OFFLINE (Web Crypto)' },
+];
+
+function buildInitialChainSteps(): ChainStepResult[] {
+  return CHAIN_STEPS_TEMPLATE.map((item) => ({
+    stepId: item.stepId,
+    label: item.label,
+    status: 'PENDING',
+    httpStatus: null,
+    errorCode: null,
+    sanitizedJson: null,
+  }));
+}
+
+function makeUniqueSyntheticTag(): string {
+  const stamp = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14);
+  const rand = Math.random().toString(36).slice(2, 6).toUpperCase();
+  return `${stamp}-${rand}`;
 }
 
 function sanitizeJsonForDisplay(value: unknown, depth = 0): unknown {
@@ -232,6 +289,24 @@ export const B2bTrialsZone: React.FC<B2bTrialsZoneProps> = ({
     useState<B2bPositiveOutcome<CreateB2bEkycSessionResponse> | null>(null);
   const [receiptOutcome, setReceiptOutcome] =
     useState<B2bPositiveOutcome<SignB2bContractEvidenceResponse> | null>(null);
+
+  // Estado da Cadeia E2E (Zona 10_ENSAIOS_B2B)
+  const [chainBirthTiming, setChainBirthTiming] = useState<'WITHIN_72H' | 'OVER_72H_REVIEW'>(
+    'WITHIN_72H'
+  );
+  const [chainPurpose, setChainPurpose] = useState('ENSAIO_E2E_REGISTO_CIVIL_CREDENCIAL');
+  const [chainTerritory, setChainTerritory] = useState('');
+  const [chainSubjectAgeYears, setChainSubjectAgeYears] = useState(28);
+  const [trustedPublicKeyPem, setTrustedPublicKeyPem] = useState('');
+  const [revocationListJson, setRevocationListJson] = useState('');
+  const [isRunningChain, setIsRunningChain] = useState(false);
+  const [chainRunTag, setChainRunTag] = useState<string | null>(null);
+  const [chainBlocker, setChainBlocker] = useState<string | null>(null);
+  const [chainReviewWarning, setChainReviewWarning] = useState<string | null>(null);
+  const [chainSteps, setChainSteps] = useState<ChainStepResult[]>(() => buildInitialChainSteps());
+  const [chainOfflineResult, setChainOfflineResult] = useState<VerifyDigitalIdOfflineResult | null>(
+    null
+  );
 
   const documentPrepared = useMemo<{
     readonly ok: boolean;
@@ -608,6 +683,348 @@ export const B2bTrialsZone: React.FC<B2bTrialsZoneProps> = ({
       });
     } finally {
       setIsSubmittingReceipt(false);
+    }
+  };
+
+  // Ensaio 5: Cadeia E2E (HEAD -> BIRTH -> CERTIFICATE -> PROVISION -> ACTIVATE -> ISSUE CREDENTIAL -> VERIFY OFFLINE)
+  const updateChainStep = (
+    stepId: ChainStepId,
+    patch: Partial<Omit<ChainStepResult, 'stepId' | 'label'>>
+  ) => {
+    setChainSteps((prev) =>
+      prev.map((step) => (step.stepId === stepId ? { ...step, ...patch } : step))
+    );
+  };
+
+  const haltRemainingChainSteps = (afterStepId: ChainStepId) => {
+    setChainSteps((prev) => {
+      let seenTarget = false;
+      return prev.map((step) => {
+        if (step.stepId === afterStepId) {
+          seenTarget = true;
+          return step;
+        }
+        if (seenTarget && step.status === 'PENDING') {
+          return {
+            ...step,
+            status: 'HALTED',
+            errorCode: 'CHAIN_HALTED_PREVIOUS_ERROR',
+          };
+        }
+        return step;
+      });
+    });
+  };
+
+  const handleRunE2eChain = async () => {
+    setChainBlocker(null);
+    setChainReviewWarning(null);
+    setChainOfflineResult(null);
+
+    if (!apiConfigured) {
+      setChainBlocker('Bloqueio: VITE_API_BASE_URL não configurado no ambiente do cliente.');
+      return;
+    }
+    if (!syncTokenToApiClient()) {
+      setChainBlocker('Bloqueio: Introduza o token Firebase Bearer em memória React.');
+      return;
+    }
+    const cleanPurpose = chainPurpose.trim();
+    if (cleanPurpose.length < 3) {
+      setChainBlocker('Bloqueio: purpose institucional obrigatório (>= 3 caracteres).');
+      return;
+    }
+    if (/BEGIN\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY/i.test(trustedPublicKeyPem)) {
+      setChainBlocker(
+        'Bloqueio de segurança (PRIVATE_KEY_FORBIDDEN_IN_BROWSER): nunca cole chave privada no navegador; forneça apenas chave pública SPKI PEM.'
+      );
+      return;
+    }
+
+    let parsedRevocationList: SignedIdentityRevocationList | null = null;
+    if (revocationListJson.trim()) {
+      try {
+        const rawRl = JSON.parse(revocationListJson.trim()) as unknown;
+        if (!rawRl || typeof rawRl !== 'object' || Array.isArray(rawRl)) {
+          setChainBlocker('Bloqueio: Lista de revogação assinada JSON inválida.');
+          return;
+        }
+        parsedRevocationList = rawRl as SignedIdentityRevocationList;
+      } catch {
+        setChainBlocker('Bloqueio: JSON da lista de revogação assinada malformado.');
+        return;
+      }
+    }
+
+    const runTag = makeUniqueSyntheticTag();
+    const synthSubjectUid = `TEST-SILA-2026-CITIZEN-${runTag}`;
+    const synthNuiRaw = `TEST-SILA-2026-NUI-${runTag}`;
+    const synthActId = `TEST-SILA-2026-ACT-${runTag}`;
+    const synthCertId = `TEST-SILA-2026-CERT-${runTag}`;
+    const synthCertIdem = `TEST-SILA-2026-IDEM-CERT-${runTag}`;
+    const synthProvEvtId = `TEST-SILA-2026-IDEVT-PROV-${runTag}`;
+    const synthProvIdem = `TEST-SILA-2026-IDEM-PROV-${runTag}`;
+    const synthActvEvtId = `TEST-SILA-2026-IDEVT-ACTV-${runTag}`;
+    const synthActvIdem = `TEST-SILA-2026-IDEM-ACTV-${runTag}`;
+    const synthCredId = `TEST-SILA-2026-CRED-${runTag}`;
+    const synthCredIdem = `TEST-SILA-2026-IDEM-CRED-${runTag}`;
+    const cleanTerritory = chainTerritory.trim() || undefined;
+
+    setChainRunTag(runTag);
+    setChainSteps(buildInitialChainSteps());
+    setIsRunningChain(true);
+
+    let currentStep: ChainStepId = 'HEAD';
+    try {
+      // 5.1 HEAD
+      currentStep = 'HEAD';
+      updateChainStep('HEAD', { status: 'RUNNING' });
+      const head: CivilLedgerHeadResponse = await silaApiClient.getCivilLedgerHead({
+        purpose: cleanPurpose,
+        ...(cleanTerritory ? { targetTerritory: cleanTerritory } : {}),
+      });
+      if (typeof head.lastSequence !== 'number' || !Number.isInteger(head.lastSequence) || head.lastSequence < 0) {
+        throw new SilaApiError({
+          status: 502,
+          code: 'INVALID_CIVIL_HEAD_RESPONSE',
+          message: 'Resposta inválida de GET /api/civil/head.',
+        });
+      }
+      updateChainStep('HEAD', {
+        status: 'OK',
+        httpStatus: 200,
+        errorCode: null,
+        sanitizedJson: sanitizeJsonForDisplay(head),
+      });
+
+      // 5.2 BIRTH (consome head.lastSequence; isExempt: false)
+      currentStep = 'BIRTH';
+      updateChainStep('BIRTH', { status: 'RUNNING' });
+      const hoursAgo = chainBirthTiming === 'OVER_72H_REVIEW' ? 96 : 24;
+      const factDateIso = new Date(Date.now() - hoursAgo * 3600 * 1000).toISOString();
+      const birthRes = await silaApiClient.submitCivilAct({
+        actId: synthActId,
+        actType: 'BIRTH',
+        subjectUid: synthSubjectUid,
+        factDate: factDateIso,
+        isExempt: false,
+        expectedSequence: head.lastSequence,
+        purpose: cleanPurpose,
+        ...(cleanTerritory ? { targetTerritory: cleanTerritory } : {}),
+        identifiers: [{ namespace: 'BI', value: synthNuiRaw }],
+        piiPayload: {
+          syntheticRun: runTag,
+          provinceCode: 'AO-LUA',
+          facilityType: 'UNIDADE_SANITARIA_ENSAIO',
+        },
+      });
+
+      const birthAct = birthRes.act as Record<string, unknown> | undefined;
+      const birthTimeliness = birthRes.timeliness as Record<string, unknown> | undefined;
+      const birthSubjectOut = typeof birthAct?.subjectUid === 'string' ? birthAct.subjectUid : null;
+      const birthActIdOut = typeof birthAct?.id === 'string' ? birthAct.id : null;
+      const birthSeqOut = typeof birthAct?.sequence === 'number' ? birthAct.sequence : null;
+      const birthEntryHashOut = typeof birthAct?.entryHash === 'string' ? birthAct.entryHash : null;
+      const birthRecordedAtOut =
+        typeof birthAct?.recordedAt === 'string' ? birthAct.recordedAt : null;
+      const feeEligibility =
+        typeof birthTimeliness?.feeEligibility === 'string'
+          ? birthTimeliness.feeEligibility
+          : null;
+
+      if (
+        !birthSubjectOut ||
+        !birthActIdOut ||
+        birthSeqOut === null ||
+        !birthEntryHashOut ||
+        !birthRecordedAtOut
+      ) {
+        throw new SilaApiError({
+          status: 502,
+          code: 'INVALID_BIRTH_RESPONSE',
+          message: 'Resposta de BIRTH incompleta para encadeamento.',
+        });
+      }
+
+      const reviewNotice =
+        feeEligibility === 'REVIEW_REQUIRED'
+          ? 'REVIEW_REQUIRED (NÃO APROVADO — REVISÃO OBRIGATÓRIA LEI N.º 6/15 ART. 4.º; SEM AUTORIZAÇÃO AUTOMÁTICA)'
+          : null;
+      if (reviewNotice) {
+        setChainReviewWarning(reviewNotice);
+      }
+
+      updateChainStep('BIRTH', {
+        status: 'OK',
+        httpStatus: 201,
+        errorCode: null,
+        warningNotice: reviewNotice,
+        sanitizedJson: sanitizeJsonForDisplay(birthRes),
+      });
+
+      // 5.3 CERTIFICATE (consome subjectUid, recordedAt -> approvalDate, sequence, actId; isExempt: false; SEM fullName)
+      currentStep = 'CERTIFICATE';
+      updateChainStep('CERTIFICATE', { status: 'RUNNING' });
+      const certRes = await silaApiClient.issueCertificate({
+        certificateId: synthCertId,
+        idempotencyKey: synthCertIdem,
+        subjectUid: birthSubjectOut,
+        certificateType: 'BIRTH',
+        approvalDate: birthRecordedAtOut,
+        isExempt: false,
+        purpose: cleanPurpose,
+        ...(cleanTerritory ? { targetTerritory: cleanTerritory } : {}),
+        identifiers: [{ namespace: 'BI', value: synthNuiRaw }],
+        minimizedCertificateData: {
+          actRef: birthActIdOut,
+          civilSequence: birthSeqOut,
+          provinceCode: 'AO-LUA',
+          issuanceChannel: 'STAGING_E2E_TRIAL',
+          synthetic: true,
+        },
+      });
+      const certStatus = certRes.idempotentReplay === true ? 200 : 201;
+      updateChainStep('CERTIFICATE', {
+        status: 'OK',
+        httpStatus: certStatus,
+        errorCode: null,
+        sanitizedJson: sanitizeJsonForDisplay(certRes),
+      });
+
+      // 5.4 PROVISION (consome birthSubjectOut)
+      currentStep = 'PROVISION';
+      updateChainStep('PROVISION', { status: 'RUNNING' });
+      const provRes = await silaApiClient.executeIdentityLifecycle({
+        action: 'PROVISION',
+        eventId: synthProvEvtId,
+        idempotencyKey: synthProvIdem,
+        citizenUid: birthSubjectOut,
+        nuiRaw: synthNuiRaw,
+        loaLevel: 2,
+        purpose: cleanPurpose,
+        ...(cleanTerritory ? { targetTerritory: cleanTerritory } : {}),
+        piiPayload: {
+          syntheticRun: runTag,
+          provinceCode: 'AO-LUA',
+        },
+      });
+      const provState = provRes.state as Record<string, unknown> | undefined;
+      const provLastSeq =
+        typeof provState?.lastSequence === 'number' ? provState.lastSequence : null;
+      if (provLastSeq === null || !Number.isInteger(provLastSeq) || provLastSeq < 1) {
+        throw new SilaApiError({
+          status: 502,
+          code: 'INVALID_PROVISION_STATE',
+          message: 'lastSequence ausente após PROVISION.',
+        });
+      }
+      updateChainStep('PROVISION', {
+        status: 'OK',
+        httpStatus: provRes.idempotentReplay === true ? 200 : 201,
+        errorCode: null,
+        sanitizedJson: sanitizeJsonForDisplay(provRes),
+      });
+
+      // 5.5 ACTIVATE (consome birthSubjectOut e provState.lastSequence)
+      currentStep = 'ACTIVATE';
+      updateChainStep('ACTIVATE', { status: 'RUNNING' });
+      const actvRes = await silaApiClient.executeIdentityLifecycle({
+        action: 'ACTIVATE',
+        eventId: synthActvEvtId,
+        idempotencyKey: synthActvIdem,
+        citizenUid: birthSubjectOut,
+        subjectAgeYears: chainSubjectAgeYears,
+        loaLevel: 3,
+        expectedSequence: provLastSeq,
+        purpose: cleanPurpose,
+        ...(cleanTerritory ? { targetTerritory: cleanTerritory } : {}),
+        piiPayload: {
+          syntheticRun: runTag,
+          loaVerified: true,
+        },
+      });
+      const actvState = actvRes.state as Record<string, unknown> | undefined;
+      if (actvState?.status !== 'ACTIVE') {
+        throw new SilaApiError({
+          status: 422,
+          code: 'IDENTITY_NOT_ACTIVE_AFTER_ACTIVATE',
+          message: 'Estado da identidade após ACTIVATE não é ACTIVE.',
+        });
+      }
+      updateChainStep('ACTIVATE', {
+        status: 'OK',
+        httpStatus: actvRes.idempotentReplay === true ? 200 : 201,
+        errorCode: null,
+        sanitizedJson: sanitizeJsonForDisplay(actvRes),
+      });
+
+      // 5.6 ISSUE CREDENTIAL (consome birthSubjectOut, birthSeqOut, birthEntryHashOut)
+      currentStep = 'ISSUE_CREDENTIAL';
+      updateChainStep('ISSUE_CREDENTIAL', { status: 'RUNNING' });
+      const credRes = await silaApiClient.issueDigitalCredential({
+        credentialId: synthCredId,
+        idempotencyKey: synthCredIdem,
+        citizenUid: birthSubjectOut,
+        subjectAgeYears: chainSubjectAgeYears,
+        purpose: cleanPurpose,
+        ...(cleanTerritory ? { targetTerritory: cleanTerritory } : {}),
+        fullAttributes: {
+          syntheticRun: runTag,
+          birthActSequence: birthSeqOut,
+          birthActEntryHash: birthEntryHashOut,
+          provinceCode: 'AO-LUA',
+        },
+      });
+      updateChainStep('ISSUE_CREDENTIAL', {
+        status: 'OK',
+        httpStatus: credRes.idempotentReplay ? 200 : 201,
+        errorCode: null,
+        sanitizedJson: sanitizeJsonForDisplay(credRes),
+      });
+
+      // 5.7 VERIFY OFFLINE (Web Crypto Ed25519 exclusivamente com trustedKeysById e CRL em memória)
+      currentStep = 'VERIFY_OFFLINE';
+      updateChainStep('VERIFY_OFFLINE', { status: 'RUNNING' });
+      const trustedKeysById = buildTrustedKeysMap({
+        defaultKeyId: credRes.qrPayload.keyId,
+        defaultPublicKeyPem: trustedPublicKeyPem.trim() || undefined,
+      });
+
+      const offlineRes = await verifyDigitalIdCredentialBrowserOffline({
+        qrPayload: credRes.qrPayload,
+        trustedKeysById,
+        revocationList: parsedRevocationList,
+      });
+      setChainOfflineResult(offlineRes);
+
+      const offlineStatusOk = offlineRes.cryptoStatus === 'CRYPTOGRAPHICALLY_VALID';
+      updateChainStep('VERIFY_OFFLINE', {
+        status: offlineStatusOk ? 'OK' : 'FAILED',
+        httpStatus: null,
+        errorCode: offlineStatusOk ? null : offlineRes.reasonCode,
+        warningNotice:
+          offlineRes.revocationStatus === 'REVOCATION_STATUS_UNKNOWN'
+            ? 'REVOCATION_STATUS_UNKNOWN (INCONCLUSIVO SEM LISTA ASSINADA FRESCA — NÃO PROMOVIDO A ACTIVE)'
+            : null,
+        sanitizedJson: sanitizeJsonForDisplay(offlineRes),
+      });
+    } catch (err) {
+      const httpStatus = err instanceof SilaApiError ? err.status : 0;
+      const errorCode = err instanceof SilaApiError ? err.code : 'UNKNOWN_CHAIN_ERROR';
+      updateChainStep(currentStep, {
+        status: 'FAILED',
+        httpStatus,
+        errorCode,
+        sanitizedJson: sanitizeJsonForDisplay({
+          error: 'CHAIN_STEP_FAILED',
+          step: currentStep,
+          httpStatus,
+          code: errorCode,
+        }),
+      });
+      haltRemainingChainSteps(currentStep);
+    } finally {
+      setIsRunningChain(false);
     }
   };
 
@@ -1031,6 +1448,230 @@ export const B2bTrialsZone: React.FC<B2bTrialsZoneProps> = ({
             )}
           </div>
         </div>
+      </div>
+
+      {/* ENSAIO 5: Cadeia E2E Completa (HEAD -> BIRTH -> CERTIFICATE -> PROVISION -> ACTIVATE -> ISSUE -> VERIFY OFFLINE) */}
+      <div className="p-3 rounded-lg bg-neutral-950 border border-neutral-800 space-y-3">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-2 border-b border-neutral-800 pb-2">
+          <span className="text-cyan-300 font-bold text-[8.5px] flex items-center gap-1.5">
+            <ShieldCheck className="w-3.5 h-3.5" />
+            5. CADEIA E2E • HEAD → BIRTH → CERTIFICATE → PROVISION → ACTIVATE → ISSUE CREDENTIAL → VERIFY OFFLINE
+          </span>
+          <span className="text-[7.5px] text-neutral-400">
+            Dados sintéticos únicos (TEST-SILA-2026-*) • isExempt: false • Sem fullName • Para ao 1.º erro (sem retry)
+          </span>
+        </div>
+
+        {chainBlocker && (
+          <div className="p-2 rounded bg-rose-950/50 border border-rose-500/40 text-rose-200 text-[8px]">
+            {chainBlocker}
+          </div>
+        )}
+
+        {chainReviewWarning && (
+          <div className="p-2 rounded bg-amber-950/50 border border-amber-500/50 text-amber-200 text-[8px] font-bold flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+            <span>{chainReviewWarning}</span>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-2">
+          <div>
+            <label className="text-neutral-400 block text-[7px] mb-0.5">JANELA BIRTH (LEI 6/15 ART. 4.º):</label>
+            <select
+              value={chainBirthTiming}
+              onChange={(e) =>
+                setChainBirthTiming(e.target.value as 'WITHIN_72H' | 'OVER_72H_REVIEW')
+              }
+              className="w-full bg-neutral-900 border border-neutral-800 rounded p-1.5 text-white"
+            >
+              <option value="WITHIN_72H">≤ 72h (WITHIN_WINDOW)</option>
+              <option value="OVER_72H_REVIEW">&gt; 72h (REVIEW_REQUIRED • NÃO APROVADO)</option>
+            </select>
+          </div>
+          <div>
+            <label className="text-neutral-400 block text-[7px] mb-0.5">PURPOSE INSTITUCIONAL:</label>
+            <input
+              type="text"
+              value={chainPurpose}
+              onChange={(e) => setChainPurpose(e.target.value)}
+              className="w-full bg-neutral-900 border border-neutral-800 rounded p-1.5 text-white"
+            />
+          </div>
+          <div>
+            <label className="text-neutral-400 block text-[7px] mb-0.5">TERRITÓRIO (OPCIONAL):</label>
+            <input
+              type="text"
+              value={chainTerritory}
+              onChange={(e) => setChainTerritory(e.target.value)}
+              placeholder="Opcional (ex.: AO-LUA)"
+              className="w-full bg-neutral-900 border border-neutral-800 rounded p-1.5 text-white"
+            />
+          </div>
+          <div>
+            <label className="text-neutral-400 block text-[7px] mb-0.5">IDADE SINTÉTICA (ANOS):</label>
+            <input
+              type="number"
+              min={0}
+              max={120}
+              value={chainSubjectAgeYears}
+              onChange={(e) => setChainSubjectAgeYears(Number(e.target.value) || 0)}
+              className="w-full bg-neutral-900 border border-neutral-800 rounded p-1.5 text-white"
+            />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-2">
+          <div>
+            <label className="text-neutral-400 block text-[7px] mb-0.5">
+              CHAVE PÚBLICA Ed25519 SPKI PEM (APENAS MEMÓRIA REACT — NUNCA CHAVE PRIVADA):
+            </label>
+            <textarea
+              rows={3}
+              value={trustedPublicKeyPem}
+              onChange={(e) => setTrustedPublicKeyPem(e.target.value)}
+              placeholder="-----BEGIN PUBLIC KEY-----&#10;MCowBQYDK2VwAyEA...&#10;-----END PUBLIC KEY-----"
+              className="w-full bg-neutral-900 border border-neutral-800 rounded p-1.5 text-white font-mono text-[7.5px]"
+            />
+          </div>
+          <div>
+            <label className="text-neutral-400 block text-[7px] mb-0.5">
+              LISTA DE REVOGAÇÃO ASSINADA JSON (OPCIONAL — SEM LISTA VÁLIDA FICA REVOCATION_STATUS_UNKNOWN):
+            </label>
+            <textarea
+              rows={3}
+              value={revocationListJson}
+              onChange={(e) => setRevocationListJson(e.target.value)}
+              placeholder='Opcional: {"listId":"...","issuedAt":"...","keyId":"...","entries":[...],"signature":{...}}'
+              className="w-full bg-neutral-900 border border-neutral-800 rounded p-1.5 text-white font-mono text-[7.5px]"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => void handleRunE2eChain()}
+            disabled={isRunningChain}
+            className="py-1.5 px-4 rounded bg-cyan-500 hover:bg-cyan-400 text-neutral-950 font-black uppercase flex items-center gap-1.5 disabled:opacity-50"
+          >
+            <Play className="w-3 h-3" />
+            <span>{isRunningChain ? 'A EXECUTAR CADEIA E2E...' : 'EXECUTAR CADEIA E2E COMPLETA'}</span>
+          </button>
+          {chainRunTag && (
+            <span className="text-[7.5px] text-neutral-400">
+              EXECUÇÃO SINTÉTICA ATUAL: <strong className="text-cyan-300">TEST-SILA-2026-*-{chainRunTag}</strong>
+            </span>
+          )}
+        </div>
+
+        <div className="space-y-1.5">
+          {chainSteps.map((step) => (
+            <div
+              key={step.stepId}
+              className={`p-2 rounded border text-[7.5px] space-y-1 ${
+                step.status === 'OK'
+                  ? 'bg-emerald-950/20 border-emerald-500/40'
+                  : step.status === 'FAILED'
+                  ? 'bg-rose-950/30 border-rose-500/50'
+                  : step.status === 'HALTED'
+                  ? 'bg-neutral-900/60 border-neutral-800 opacity-70'
+                  : step.status === 'RUNNING'
+                  ? 'bg-cyan-950/30 border-cyan-500/50'
+                  : 'bg-[#0d1017] border-neutral-800'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-1">
+                <span className="font-bold text-neutral-200">{step.label}</span>
+                <div className="flex flex-wrap items-center gap-1">
+                  <span
+                    className={`px-1.5 py-0.5 rounded font-bold ${
+                      step.status === 'OK'
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : step.status === 'FAILED'
+                        ? 'bg-rose-500/20 text-rose-300'
+                        : step.status === 'HALTED'
+                        ? 'bg-amber-500/15 text-amber-300'
+                        : step.status === 'RUNNING'
+                        ? 'bg-cyan-500/20 text-cyan-300'
+                        : 'bg-neutral-800 text-neutral-400'
+                    }`}
+                  >
+                    {step.status}
+                  </span>
+                  {step.httpStatus !== null && (
+                    <span className="px-1.5 py-0.5 rounded bg-neutral-900 border border-neutral-700 text-neutral-200 font-bold">
+                      HTTP {step.httpStatus}
+                    </span>
+                  )}
+                  {step.errorCode && (
+                    <span className="px-1.5 py-0.5 rounded bg-neutral-900 border border-rose-500/40 text-rose-300 font-bold">
+                      {step.errorCode}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {step.warningNotice && (
+                <div className="p-1.5 rounded bg-amber-950/50 border border-amber-500/40 text-amber-200 font-bold">
+                  {step.warningNotice}
+                </div>
+              )}
+
+              {step.sanitizedJson !== null && (
+                <pre className="p-1.5 rounded bg-neutral-950 border border-neutral-800 text-neutral-300 overflow-x-auto max-h-32">
+                  {JSON.stringify(step.sanitizedJson, null, 2)}
+                </pre>
+              )}
+            </div>
+          ))}
+        </div>
+
+        {chainOfflineResult && (
+          <div className="p-2.5 rounded bg-[#0d1017] border border-cyan-500/30 space-y-1.5 text-[7.5px]">
+            <div className="flex flex-wrap items-center justify-between gap-1">
+              <span className="font-bold text-cyan-300">
+                RESUMO VERIFICAÇÃO OFFLINE WEB CRYPTO (LIMITAÇÕES EXPLICITADAS)
+              </span>
+              <div className="flex flex-wrap items-center gap-1">
+                <span
+                  className={`px-1.5 py-0.5 rounded font-bold ${
+                    chainOfflineResult.cryptoStatus === 'CRYPTOGRAPHICALLY_VALID'
+                      ? 'bg-emerald-500/20 text-emerald-300'
+                      : 'bg-rose-500/20 text-rose-300'
+                  }`}
+                >
+                  {chainOfflineResult.cryptoStatus}
+                </span>
+                <span
+                  className={`px-1.5 py-0.5 rounded font-bold border ${
+                    chainOfflineResult.revocationStatus === 'REVOCATION_STATUS_UNKNOWN'
+                      ? 'bg-amber-500/20 border-amber-500/40 text-amber-300'
+                      : chainOfflineResult.revocationStatus === 'ACTIVE'
+                      ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                      : 'bg-rose-500/20 border-rose-500/40 text-rose-300'
+                  }`}
+                >
+                  {chainOfflineResult.revocationStatus}
+                </span>
+                <span className="px-1.5 py-0.5 rounded bg-neutral-900 border border-neutral-700 text-neutral-300">
+                  {chainOfflineResult.reasonCode}
+                </span>
+              </div>
+            </div>
+            <div className="text-neutral-400">
+              replayPreventionGuaranteed: {String(chainOfflineResult.offlineLimits.replayPreventionGuaranteed)} •{' '}
+              instantRevocationGuaranteed: {String(chainOfflineResult.offlineLimits.instantRevocationGuaranteed)} •{' '}
+              cryptographicallyValidMeansIdentityCurrentlyActive:{' '}
+              {String(chainOfflineResult.offlineLimits.cryptographicallyValidMeansIdentityCurrentlyActive)}
+            </div>
+            <ul className="list-disc pl-4 text-neutral-400 space-y-0.5">
+              {chainOfflineResult.offlineLimits.notes.map((note) => (
+                <li key={note}>{note}</li>
+              ))}
+            </ul>
+          </div>
+        )}
       </div>
     </div>
   );

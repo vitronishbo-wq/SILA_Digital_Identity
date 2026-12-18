@@ -125,12 +125,12 @@ export const CitizenProfile: React.FC<CitizenProfileProps> = ({
             <div className="flex items-center gap-1.5 min-w-0">
               <Key className="w-3.5 h-3.5 text-purple-400 shrink-0" />
               <div className="flex flex-col min-w-0">
-                <span className="font-bold text-white truncate text-[10px]">PIN PADRÃO</span>
-                <span className="text-[8px] text-neutral-400 truncate">12345</span>
+                <span className="font-bold text-white truncate text-[10px]">PIN DE ACESSO</span>
+                <span className="text-[8px] text-neutral-400 truncate">Encriptado (scrypt)</span>
               </div>
             </div>
             <span className="px-1.5 py-0.5 rounded text-[9px] font-bold text-amber-400 bg-amber-500/10 border border-amber-500/30">
-              12345
+              PROTEGIDO
             </span>
           </div>
 

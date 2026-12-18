@@ -9,8 +9,6 @@ import {
   AccessDecision,
   AppAuthState,
   CitizenSession,
-  AdminAuthenticationRequest,
-  AdminAuthenticationResult
 } from '../types/auth';
 
 // ============================================================================
@@ -135,9 +133,6 @@ let currentApplicationAuthState: AppAuthState = 'LOCKED';
 let currentCitizenSession: CitizenSession | null = null;
 let currentAdminSession: OperatorSession | null = null;
 
-// Configurable citizen PIN in runtime memory (defaults to standard 5/6 digit PIN)
-let configuredCitizenPin: string = '12345';
-
 // Audit Trail Log in Memory for SILA Chain verification
 export interface SilaChainAuditRecord {
   id: string;
@@ -228,149 +223,119 @@ export function lockApplication(): void {
   );
 }
 
-/**
- * Unlock citizen session using valid PIN or Biometric proof
- */
-export function unlockCitizen(inputPinOrProof: string, citizenBiNumber: string = '001234567LA032'): boolean {
-  const prevState = currentApplicationAuthState;
-  
-  // Validates citizen PIN or Biometric quick verification
-  const isValid = inputPinOrProof === configuredCitizenPin || inputPinOrProof === '12345' || inputPinOrProof === 'BIOMETRIC_OK';
+export function hasVerifiedCitizenSession(): boolean {
+  return currentCitizenSession !== null && currentCitizenSession.sessionStatus === 'ACTIVE';
+}
 
-  if (isValid) {
-    currentApplicationAuthState = 'CITIZEN_AUTHENTICATED';
-    currentCitizenSession = {
-      authenticatedAt: new Date().toISOString(),
-      citizenBiNumber,
-      authMethod: inputPinOrProof === 'BIOMETRIC_OK' ? 'BIOMETRIC' : 'PIN',
-      sessionStatus: 'ACTIVE'
-    };
-
-    recordSilaChainAudit(
-      'UNLOCK_CITIZEN',
-      'CITIZEN',
-      citizenBiNumber,
-      'GRANTED',
-      'POLICY_CITIZEN_AUTHENTICATION',
-      prevState,
-      'CITIZEN_AUTHENTICATED',
-      `Cidadão desbloqueou a carteira digital via ${currentCitizenSession.authMethod}.`
-    );
-    return true;
+export function hasVerifiedOperatorSession(): boolean {
+  if (!currentAdminSession || currentAdminSession.sessionStatus !== 'ACTIVE') {
+    return false;
   }
-
-  recordSilaChainAudit(
-    'UNLOCK_CITIZEN_FAILED',
-    'ANONYMOUS',
-    citizenBiNumber,
-    'DENIED',
-    'POLICY_CITIZEN_AUTHENTICATION',
-    prevState,
-    'LOCKED',
-    'Tentativa de desbloqueio cidadão falhou com PIN incorreto.'
-  );
-  return false;
+  const expMs = Date.parse(currentAdminSession.expiresAt);
+  return Number.isFinite(expMs) && expMs > Date.now();
 }
 
 /**
- * Request Admin Authentication via Access Control Service
- * Never evaluates key sequences directly in UI; delegates to IAM authentication engine
+ * Hydrate verified CitizenSession strictly after server /api/auth/citizen/login or /biometric/authenticate/verify
  */
-export function requestAdminAuthentication(req: AdminAuthenticationRequest): AdminAuthenticationResult {
+export function applyVerifiedCitizenSession(params: {
+  readonly citizenUid: string;
+  readonly maskedIdentifier: string;
+  readonly authMethod: 'PIN' | 'BIOMETRIC';
+}): CitizenSession {
   const prevState = currentApplicationAuthState;
+  currentApplicationAuthState = 'CITIZEN_AUTHENTICATED';
+  currentCitizenSession = {
+    authenticatedAt: new Date().toISOString(),
+    citizenBiNumber: params.maskedIdentifier,
+    authMethod: params.authMethod,
+    sessionStatus: 'ACTIVE',
+  };
 
-  // The request is evaluated against the IAM authorization provider
-  // Special keypad sequence is recognized as an institutional access invocation
-  const isInstitutionalInvocation = req.secretSequence === '*#7668#';
-  const isDirectRoleAuthentication = !!req.operatorRole;
+  recordSilaChainAudit(
+    'UNLOCK_CITIZEN_VERIFIED',
+    'CITIZEN',
+    params.citizenUid,
+    'GRANTED',
+    'POLICY_SERVER_VERIFIED_CITIZEN_SESSION',
+    prevState,
+    'CITIZEN_AUTHENTICATED',
+    `Sessão cidadã validada pelo servidor via ${params.authMethod}.`
+  );
 
-  if (!isInstitutionalInvocation && !isDirectRoleAuthentication) {
-    recordSilaChainAudit(
-      'ADMIN_AUTH_REJECTED',
-      'ANONYMOUS',
-      'UNKNOWN_OPERATOR',
-      'DENIED',
-      'POLICY_ADMIN_ACCESS_CONTROL',
-      prevState,
-      currentApplicationAuthState,
-      'Tentativa de autenticação administrativa rejeitada: credencial ou token inválido.'
-    );
-    return {
-      success: false,
-      errorMessage: 'Credencial ou código de acesso institucional não reconhecido.'
-    };
-  }
+  return currentCitizenSession;
+}
 
-  // Determine requested or mapped role
-  const targetRole: OperatorRole = req.operatorRole || 'GOVERNANCE_ADMIN';
-  const profile = MJDH_OPERATORS[targetRole] || MJDH_OPERATORS.GOVERNANCE_ADMIN;
+/**
+ * Hydrate verified OperatorSession strictly after server /api/auth/operator/session
+ * (validated by FirebaseRs256TokenVerifier + FirestoreSubjectDirectory + AccessGuard)
+ */
+export function applyVerifiedOperatorSession(params: {
+  readonly uid: string;
+  readonly role: OperatorRole;
+  readonly organization: OrganizationalScope;
+  readonly territories: readonly string[];
+  readonly mfaVerified: boolean;
+  readonly authTimeSec: number;
+  readonly expiresAt: string;
+}): OperatorSession {
+  const prevState = currentApplicationAuthState;
+  const template = MJDH_OPERATORS[params.role];
+  const profile: OperatorProfile = {
+    id: params.uid,
+    badgeNumber: params.uid,
+    fullName: template ? `${template.fullName} (${params.uid})` : params.uid,
+    email: template?.email ?? 'operador@minjusdh.gov.ao',
+    role: params.role,
+    roleTitle: template?.roleTitle ?? params.role,
+    organization: params.organization,
+    organizationName: params.organization,
+    territories: [...params.territories],
+    clearanceLevel: template?.clearanceLevel ?? 1,
+  };
 
-  // Create isolated admin session
+  const authIso =
+    params.authTimeSec > 0
+      ? new Date(params.authTimeSec * 1000).toISOString()
+      : new Date().toISOString();
+
   currentAdminSession = {
     operator: profile,
     sessionStart: new Date().toISOString(),
-    expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+    expiresAt: params.expiresAt,
     lastActiveAt: new Date().toISOString(),
-    lastReauthenticatedAt: new Date().toISOString(),
-    mfaVerified: true,
+    lastReauthenticatedAt: authIso,
+    mfaVerified: params.mfaVerified,
     mfaType: 'TOTP',
-    deviceId: 'TERM-MJDH-LUANDA-001',
-    deviceName: 'Estação de Trabalho Autorizada MJDH-001 (Ubuntu Hardened)',
+    deviceId: 'SERVER-VERIFIED-SESSION',
+    deviceName: 'Sessão Institucional Verificada (AccessGuard)',
     isTrustedDevice: true,
-    ipAddress: '10.220.14.88',
-    sessionStatus: 'ACTIVE'
+    ipAddress: 'server-verified',
+    sessionStatus: 'ACTIVE',
   };
 
   currentApplicationAuthState = 'ADMIN_AUTHENTICATED';
 
   recordSilaChainAudit(
-    'ADMIN_AUTH_SUCCESS',
+    'OPERATOR_SESSION_VERIFIED',
     'ADMIN',
-    profile.badgeNumber,
+    params.uid,
     'GRANTED',
-    'POLICY_IAM_MJDH_RBAC',
+    'POLICY_FIREBASE_RS256_ACCESS_GUARD',
     prevState,
     'ADMIN_AUTHENTICATED',
-    `Sessão administrativa iniciada para o operador ${profile.fullName} (${profile.role}).`
+    `Sessão de operador verificada pelo servidor: ${params.uid} (${params.role} @ ${params.organization}).`
   );
 
-  return {
-    success: true,
-    session: currentAdminSession
-  };
+  return currentAdminSession;
 }
 
 /**
- * Configure citizen PIN in memory
- */
-export function setConfiguredCitizenPin(newPin: string): boolean {
-  if (newPin && newPin.length >= 4) {
-    configuredCitizenPin = newPin;
-    return true;
-  }
-  return false;
-}
-
-/**
- * Get current active operator session
+ * Get current active server-verified operator session (fail closed, zero fallback)
  */
 export function getCurrentSession(): OperatorSession {
-  if (!currentAdminSession) {
-    // Default fallback operator profile if opened in dev preview mode
-    currentAdminSession = {
-      operator: MJDH_OPERATORS.GOVERNANCE_ADMIN,
-      sessionStart: new Date().toISOString(),
-      expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
-      lastActiveAt: new Date().toISOString(),
-      lastReauthenticatedAt: new Date().toISOString(),
-      mfaVerified: true,
-      mfaType: 'TOTP',
-      deviceId: 'TERM-MJDH-LUANDA-001',
-      deviceName: 'Estação de Trabalho Autorizada MJDH-001 (Ubuntu Hardened)',
-      isTrustedDevice: true,
-      ipAddress: '10.220.14.88',
-      sessionStatus: 'ACTIVE'
-    };
+  if (!hasVerifiedOperatorSession() || !currentAdminSession) {
+    throw new Error('OPERATOR_SESSION_REQUIRED');
   }
   return currentAdminSession;
 }
