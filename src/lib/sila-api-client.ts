@@ -88,9 +88,20 @@ export function isWebAuthnBrowserSupported(): boolean {
   return typeof window !== 'undefined' && browserSupportsWebAuthn();
 }
 
+const DEFAULT_RENDER_API_BASE_URL = 'https://sila-digital-identity-govos.onrender.com';
+
 export function getApiBaseUrl(): string {
-  const raw = (import.meta.env.VITE_API_BASE_URL ?? '').trim();
-  return raw.replace(/\/+$/, '');
+  const raw = (import.meta.env.VITE_API_BASE_URL ?? '').trim().replace(/\/+$/, '');
+  if (raw) {
+    return raw;
+  }
+  if (typeof window !== 'undefined') {
+    const hostname = window.location.hostname.toLowerCase();
+    if (hostname !== 'localhost' && hostname !== '127.0.0.1') {
+      return DEFAULT_RENDER_API_BASE_URL;
+    }
+  }
+  return '';
 }
 
 export function isApiConfigured(): boolean {
