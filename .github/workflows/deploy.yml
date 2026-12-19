@@ -77,12 +77,22 @@ jobs:
           VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
         run: npm run build
 
-      - name: Deploy to Firebase Hosting
+      - name: Deploy to Firebase Hosting (gen-lang-client-0113821724)
         uses: FirebaseExtended/action-hosting-deploy@v0
         with:
           repoToken: '${{ secrets.GITHUB_TOKEN }}'
           firebaseServiceAccount: '${{ secrets.FIREBASE_SERVICE_ACCOUNT_GEN_LANG_CLIENT_0113821724 }}'
           channelId: live
+          target: primary
+          projectId: gen-lang-client-0113821724
+
+      - name: Deploy to Firebase Hosting (silaid)
+        uses: FirebaseExtended/action-hosting-deploy@v0
+        with:
+          repoToken: '${{ secrets.GITHUB_TOKEN }}'
+          firebaseServiceAccount: '${{ secrets.FIREBASE_SERVICE_ACCOUNT_GEN_LANG_CLIENT_0113821724 }}'
+          channelId: live
+          target: silaid
           projectId: gen-lang-client-0113821724
 
       - name: Deploy Firestore Security Rules
