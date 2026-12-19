@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Citizen } from '../../types/identity';
 import {
+  ChevronDown,
   Eye,
   EyeOff,
   Fingerprint,
@@ -9,11 +10,20 @@ import {
   KeyRound,
   Lock,
   LogIn,
+  Mail,
   Scale,
   ShieldCheck,
   UserRound,
   Users,
 } from 'lucide-react';
+import { getApp } from 'firebase/app';
+import {
+  getAuth,
+  inMemoryPersistence,
+  setPersistence,
+  signInWithEmailAndPassword,
+} from 'firebase/auth';
+import { db as _firebaseInitAnchor } from '../../lib/firebase';
 import angolaLoginBackdrop from '../../assets/images/angola_login_backdrop_1797633015219.jpg';
 import { SilaLogo } from './SilaLogo';
 import {
@@ -39,7 +49,13 @@ interface AppPinLockProps {
   onUnlockAdmin?: () => void;
 }
 
-type InvalidField = 'identifier' | 'pin' | 'operatorToken' | null;
+type InvalidField =
+  | 'identifier'
+  | 'pin'
+  | 'operatorEmail'
+  | 'operatorPassword'
+  | 'operatorToken'
+  | null;
 
 export const AppPinLock: React.FC<AppPinLockProps> = ({
   citizen,
@@ -53,6 +69,10 @@ export const AppPinLock: React.FC<AppPinLockProps> = ({
   const [identifierValue, setIdentifierValue] = useState<string>('');
   const [pin, setPin] = useState<string>('');
   const [showPin, setShowPin] = useState<boolean>(false);
+  const [operatorEmail, setOperatorEmail] = useState<string>('');
+  const [operatorPassword, setOperatorPassword] = useState<string>('');
+  const [showOperatorPassword, setShowOperatorPassword] = useState<boolean>(false);
+  const [showManualToken, setShowManualToken] = useState<boolean>(false);
   const [operatorToken, setOperatorToken] = useState<string>('');
   const [showOperatorToken, setShowOperatorToken] = useState<boolean>(false);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
@@ -73,6 +93,27 @@ export const AppPinLock: React.FC<AppPinLockProps> = ({
   const mapAuthError = (err: unknown): string => {
     if (err instanceof SilaApiError) {
       return translateAuthErrorCode(t, err.code);
+    }
+    if (err && typeof err === 'object' && 'code' in err && typeof err.code === 'string') {
+      switch (err.code) {
+        case 'auth/invalid-credential':
+        case 'auth/wrong-password':
+        case 'auth/user-not-found':
+        case 'auth/invalid-email':
+          return t.apiErrors.FIREBASE_INVALID_CREDENTIALS;
+        case 'auth/user-disabled':
+          return t.apiErrors.FIREBASE_USER_DISABLED;
+        case 'auth/too-many-requests':
+          return t.apiErrors.FIREBASE_TOO_MANY_REQUESTS;
+        case 'auth/multi-factor-auth-required':
+          return t.apiErrors.FIREBASE_MFA_REQUIRED;
+        case 'auth/network-request-failed':
+          return t.apiErrors.FIREBASE_NETWORK_ERROR;
+        default:
+          if (err.code.startsWith('auth/')) {
+            return `${t.apiErrors.fallbackCodePrefix} (${err.code}).`;
+          }
+      }
     }
     return t.apiErrors.fallbackGeneric;
   };
@@ -153,6 +194,65 @@ export const AppPinLock: React.FC<AppPinLockProps> = ({
     }
   };
 
+  const completeOperatorSession = async (firebaseBearerToken: string) => {
+    const session = await silaApiClient.createOperatorSession({
+      firebaseBearerToken,
+      purpose: 'ABERTURA_SESSAO_OPERADOR_MJDH',
+    });
+    applyVerifiedOperatorSession({
+      uid: session.operator.uid,
+      role: session.operator.role,
+      organization: session.operator.organization,
+      territories: session.operator.territories,
+      mfaVerified: session.operator.mfaVerified,
+      authTimeSec: session.operator.authTimeSec,
+      expiresAt: session.expiresAt,
+    });
+    setOperatorToken('');
+    setSuccessLabel(t.successOperatorSession);
+    if (onUnlockAdmin) {
+      onUnlockAdmin();
+    } else {
+      onUnlockCitizen();
+    }
+  };
+
+  const handleOperatorEmailSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isSubmitting || biometricScanning) return;
+
+    const cleanEmail = operatorEmail.trim();
+    const rawPassword = operatorPassword;
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setInvalidField('operatorEmail');
+      setErrorMsg(t.validationInvalidOperatorEmail);
+      return;
+    }
+    if (!rawPassword) {
+      setInvalidField('operatorPassword');
+      setErrorMsg(t.validationMissingOperatorPassword);
+      return;
+    }
+
+    clearFeedback();
+    setIsSubmitting(true);
+    try {
+      void _firebaseInitAnchor;
+      const auth = getAuth(getApp());
+      await setPersistence(auth, inMemoryPersistence);
+      const userCredential = await signInWithEmailAndPassword(auth, cleanEmail, rawPassword);
+      setOperatorPassword('');
+      const idToken = await userCredential.user.getIdToken(true);
+      await completeOperatorSession(idToken);
+    } catch (err) {
+      setOperatorPassword('');
+      setErrorMsg(mapAuthError(err));
+    } finally {
+      setOperatorPassword('');
+      setIsSubmitting(false);
+    }
+  };
+
   const handleOperatorSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isSubmitting || biometricScanning) return;
@@ -167,26 +267,7 @@ export const AppPinLock: React.FC<AppPinLockProps> = ({
     clearFeedback();
     setIsSubmitting(true);
     try {
-      const session = await silaApiClient.createOperatorSession({
-        firebaseBearerToken: cleanToken,
-        purpose: 'ABERTURA_SESSAO_OPERADOR_MJDH',
-      });
-      applyVerifiedOperatorSession({
-        uid: session.operator.uid,
-        role: session.operator.role,
-        organization: session.operator.organization,
-        territories: session.operator.territories,
-        mfaVerified: session.operator.mfaVerified,
-        authTimeSec: session.operator.authTimeSec,
-        expiresAt: session.expiresAt,
-      });
-      setOperatorToken('');
-      setSuccessLabel(t.successOperatorSession);
-      if (onUnlockAdmin) {
-        onUnlockAdmin();
-      } else {
-        onUnlockCitizen();
-      }
+      await completeOperatorSession(cleanToken);
     } catch (err) {
       setErrorMsg(mapAuthError(err));
     } finally {
@@ -508,68 +589,202 @@ export const AppPinLock: React.FC<AppPinLockProps> = ({
                 </button>
               </form>
             ) : (
-              <form onSubmit={handleOperatorSubmit} noValidate className="space-y-4">
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="sila-operator-token"
-                    className="block text-xs font-semibold text-neutral-200"
+              <div className="space-y-4">
+                <form onSubmit={handleOperatorEmailSubmit} noValidate className="space-y-3.5">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="sila-operator-email"
+                      className="block text-xs font-semibold text-neutral-200"
+                    >
+                      {t.operatorEmailLabel}
+                    </label>
+                    <div className="relative">
+                      <Mail
+                        className="w-4 h-4 text-neutral-300 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                        aria-hidden="true"
+                      />
+                      <input
+                        id="sila-operator-email"
+                        name="operatorEmail"
+                        type="email"
+                        autoComplete="email"
+                        value={operatorEmail}
+                        onChange={(e) => {
+                          setOperatorEmail(e.target.value);
+                          if (invalidField === 'operatorEmail') {
+                            setInvalidField(null);
+                            setErrorMsg(null);
+                          }
+                        }}
+                        aria-invalid={invalidField === 'operatorEmail'}
+                        aria-describedby={errorMsg ? 'sila-login-error' : undefined}
+                        placeholder={t.operatorEmailPlaceholder}
+                        className={`${inputBaseClass} ${
+                          invalidField === 'operatorEmail'
+                            ? 'border-rose-400/80'
+                            : 'border-white/20 hover:border-white/35'
+                        }`}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="sila-operator-password"
+                      className="block text-xs font-semibold text-neutral-200"
+                    >
+                      {t.operatorPasswordLabel}
+                    </label>
+                    <div className="relative">
+                      <Lock
+                        className="w-4 h-4 text-neutral-300 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                        aria-hidden="true"
+                      />
+                      <input
+                        id="sila-operator-password"
+                        name="operatorPassword"
+                        type={showOperatorPassword ? 'text' : 'password'}
+                        autoComplete="current-password"
+                        value={operatorPassword}
+                        onChange={(e) => {
+                          setOperatorPassword(e.target.value);
+                          if (invalidField === 'operatorPassword') {
+                            setInvalidField(null);
+                            setErrorMsg(null);
+                          }
+                        }}
+                        aria-invalid={invalidField === 'operatorPassword'}
+                        aria-describedby={errorMsg ? 'sila-login-error' : undefined}
+                        placeholder={t.operatorPasswordPlaceholder}
+                        className={`${inputBaseClass} pr-12 ${
+                          invalidField === 'operatorPassword'
+                            ? 'border-rose-400/80'
+                            : 'border-white/20 hover:border-white/35'
+                        }`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowOperatorPassword((prev) => !prev)}
+                        aria-pressed={showOperatorPassword}
+                        aria-label={
+                          showOperatorPassword
+                            ? t.hideOperatorPasswordAria
+                            : t.showOperatorPasswordAria
+                        }
+                        className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-neutral-300 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                      >
+                        {showOperatorPassword ? (
+                          <EyeOff className="w-4 h-4" />
+                        ) : (
+                          <Eye className="w-4 h-4" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={isSubmitting || biometricScanning}
+                    className="w-full min-h-[48px] px-4 rounded-xl bg-gradient-to-r from-[#d4972a] via-[#eab34a] to-[#c9871d] hover:from-[#e0a435] hover:to-[#d79628] text-[#090a0d] font-bold text-sm flex items-center justify-center gap-2 shadow-[0_10px_28px_rgba(212,151,42,0.28)] transition-colors disabled:opacity-55 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300 focus-visible:ring-offset-2 focus-visible:ring-offset-[#0b0d12]"
                   >
-                    {t.operatorTokenLabel}
-                  </label>
-                  <div className="relative">
-                    <KeyRound
-                      className="w-4 h-4 text-neutral-300 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                    <ShieldCheck className="w-4 h-4" aria-hidden="true" />
+                    <span>{isSubmitting ? t.operatorSubmitLoading : t.operatorSubmitIdle}</span>
+                  </button>
+                </form>
+
+                <div className="pt-1 border-t border-white/10">
+                  <button
+                    type="button"
+                    aria-expanded={showManualToken}
+                    aria-controls="sila-manual-token-panel"
+                    onClick={() => {
+                      setShowManualToken((prev) => !prev);
+                      clearFeedback();
+                    }}
+                    className="w-full min-h-[44px] px-2 flex items-center justify-between text-xs font-medium text-neutral-300 hover:text-amber-300 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                  >
+                    <span>
+                      {showManualToken ? t.operatorManualToggleHide : t.operatorManualToggleShow}
+                    </span>
+                    <ChevronDown
+                      className={`w-4 h-4 transition-transform ${showManualToken ? 'rotate-180' : ''}`}
                       aria-hidden="true"
                     />
-                    <input
-                      id="sila-operator-token"
-                      name="operatorToken"
-                      type={showOperatorToken ? 'text' : 'password'}
-                      autoComplete="off"
-                      value={operatorToken}
-                      onChange={(e) => {
-                        setOperatorToken(e.target.value);
-                        if (invalidField === 'operatorToken') {
-                          setInvalidField(null);
-                          setErrorMsg(null);
-                        }
-                      }}
-                      aria-invalid={invalidField === 'operatorToken'}
-                      aria-describedby={errorMsg ? 'sila-login-error' : undefined}
-                      placeholder={t.operatorTokenPlaceholder}
-                      className={`${inputBaseClass} pr-12 ${
-                        invalidField === 'operatorToken'
-                          ? 'border-rose-400/80'
-                          : 'border-white/20 hover:border-white/35'
-                      }`}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowOperatorToken((prev) => !prev)}
-                      aria-pressed={showOperatorToken}
-                      aria-label={
-                        showOperatorToken ? t.hideOperatorTokenAria : t.showOperatorTokenAria
-                      }
-                      className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-neutral-300 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
-                    >
-                      {showOperatorToken ? (
-                        <EyeOff className="w-4 h-4" />
-                      ) : (
-                        <Eye className="w-4 h-4" />
-                      )}
-                    </button>
-                  </div>
-                </div>
+                  </button>
 
-                <button
-                  type="submit"
-                  disabled={isSubmitting || biometricScanning}
-                  className="w-full min-h-[48px] px-4 rounded-xl bg-gradient-to-r from-[#d4972a] via-[#eab34a] to-[#c9871d] hover:from-[#e0a435] hover:to-[#d79628] text-[#090a0d] font-bold text-sm flex items-center justify-center gap-2 shadow-[0_10px_28px_rgba(212,151,42,0.28)] transition-colors disabled:opacity-55 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300 focus-visible:ring-offset-2 focus-visible:ring-offset-[#0b0d12]"
-                >
-                  <ShieldCheck className="w-4 h-4" aria-hidden="true" />
-                  <span>{isSubmitting ? t.operatorSubmitLoading : t.operatorSubmitIdle}</span>
-                </button>
-              </form>
+                  {showManualToken && (
+                    <form
+                      id="sila-manual-token-panel"
+                      onSubmit={handleOperatorSubmit}
+                      noValidate
+                      className="mt-2.5 space-y-3"
+                    >
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="sila-operator-token"
+                          className="block text-xs font-semibold text-neutral-200"
+                        >
+                          {t.operatorTokenLabel}
+                        </label>
+                        <div className="relative">
+                          <KeyRound
+                            className="w-4 h-4 text-neutral-300 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                            aria-hidden="true"
+                          />
+                          <input
+                            id="sila-operator-token"
+                            name="operatorToken"
+                            type={showOperatorToken ? 'text' : 'password'}
+                            autoComplete="off"
+                            value={operatorToken}
+                            onChange={(e) => {
+                              setOperatorToken(e.target.value);
+                              if (invalidField === 'operatorToken') {
+                                setInvalidField(null);
+                                setErrorMsg(null);
+                              }
+                            }}
+                            aria-invalid={invalidField === 'operatorToken'}
+                            aria-describedby={errorMsg ? 'sila-login-error' : undefined}
+                            placeholder={t.operatorTokenPlaceholder}
+                            className={`${inputBaseClass} pr-12 ${
+                              invalidField === 'operatorToken'
+                                ? 'border-rose-400/80'
+                                : 'border-white/20 hover:border-white/35'
+                            }`}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowOperatorToken((prev) => !prev)}
+                            aria-pressed={showOperatorToken}
+                            aria-label={
+                              showOperatorToken ? t.hideOperatorTokenAria : t.showOperatorTokenAria
+                            }
+                            className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-neutral-300 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                          >
+                            {showOperatorToken ? (
+                              <EyeOff className="w-4 h-4" />
+                            ) : (
+                              <Eye className="w-4 h-4" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      <button
+                        type="submit"
+                        disabled={isSubmitting || biometricScanning}
+                        className="w-full min-h-[46px] px-4 rounded-xl border border-white/25 bg-black/45 hover:bg-black/65 hover:border-amber-400/60 text-white font-semibold text-xs flex items-center justify-center gap-2 transition-colors disabled:opacity-55 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                      >
+                        <KeyRound className="w-4 h-4 text-amber-300" aria-hidden="true" />
+                        <span>
+                          {isSubmitting ? t.operatorSubmitLoading : t.operatorManualSubmitIdle}
+                        </span>
+                      </button>
+                    </form>
+                  )}
+                </div>
+              </div>
             )}
 
             <p className="mt-4 pt-3 border-t border-white/10 text-center text-[11px] font-medium tracking-wider uppercase text-neutral-300">

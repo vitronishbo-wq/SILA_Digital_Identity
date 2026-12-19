@@ -31,16 +31,27 @@ export interface LoginTranslationDictionary {
   readonly dividerOr: string;
   readonly biometricIdle: string;
   readonly biometricLoading: string;
+  readonly operatorEmailLabel: string;
+  readonly operatorEmailPlaceholder: string;
+  readonly operatorPasswordLabel: string;
+  readonly operatorPasswordPlaceholder: string;
+  readonly showOperatorPasswordAria: string;
+  readonly hideOperatorPasswordAria: string;
+  readonly operatorManualToggleShow: string;
+  readonly operatorManualToggleHide: string;
   readonly operatorTokenLabel: string;
   readonly operatorTokenPlaceholder: string;
   readonly showOperatorTokenAria: string;
   readonly hideOperatorTokenAria: string;
   readonly operatorSubmitIdle: string;
   readonly operatorSubmitLoading: string;
+  readonly operatorManualSubmitIdle: string;
   readonly sessionVerifiedBadge: string;
   readonly validationMissingIdentifier: string;
   readonly validationMissingBiometricIdentifier: string;
   readonly validationInvalidPin: string;
+  readonly validationInvalidOperatorEmail: string;
+  readonly validationMissingOperatorPassword: string;
   readonly validationMissingOperatorToken: string;
   readonly validationWebAuthnUnsupported: string;
   readonly successCitizenSession: string;
@@ -71,6 +82,11 @@ export interface LoginTranslationDictionary {
     readonly NETWORK_ERROR: string;
     readonly AUTH_PEPPER_NOT_CONFIGURED: string;
     readonly WEBAUTHN_CONFIG_ERROR: string;
+    readonly FIREBASE_INVALID_CREDENTIALS: string;
+    readonly FIREBASE_USER_DISABLED: string;
+    readonly FIREBASE_TOO_MANY_REQUESTS: string;
+    readonly FIREBASE_MFA_REQUIRED: string;
+    readonly FIREBASE_NETWORK_ERROR: string;
     readonly fallbackCodePrefix: string;
     readonly fallbackGeneric: string;
   };
@@ -124,17 +140,28 @@ export const LOGIN_TRANSLATIONS: Readonly<Record<LoginLocale, LoginTranslationDi
     dividerOr: 'Ou',
     biometricIdle: 'Autenticação Biométrica',
     biometricLoading: 'A validar biometria...',
+    operatorEmailLabel: 'E-mail Institucional',
+    operatorEmailPlaceholder: 'operador@mjdh.gov.ao',
+    operatorPasswordLabel: 'Palavra-passe',
+    operatorPasswordPlaceholder: 'Introduza a palavra-passe',
+    showOperatorPasswordAria: 'Mostrar palavra-passe',
+    hideOperatorPasswordAria: 'Ocultar palavra-passe',
+    operatorManualToggleShow: 'Usar token RS256 manual',
+    operatorManualToggleHide: 'Ocultar token RS256 manual',
     operatorTokenLabel: 'Token Institucional (Firebase RS256)',
     operatorTokenPlaceholder: 'Cole o token Bearer autorizado',
     showOperatorTokenAria: 'Mostrar token institucional',
     hideOperatorTokenAria: 'Ocultar token institucional',
-    operatorSubmitIdle: 'Iniciar Sessão de Operador',
+    operatorSubmitIdle: 'Entrar como Operador',
     operatorSubmitLoading: 'A validar credencial...',
+    operatorManualSubmitIdle: 'Iniciar Sessão com Token Manual',
     sessionVerifiedBadge: 'Sessão verificada pelo servidor',
     validationMissingIdentifier: 'Introduza o número de BI, NIF ou Passaporte.',
     validationMissingBiometricIdentifier:
       'Indique primeiro o seu BI, NIF ou Passaporte para iniciar a autenticação biométrica.',
     validationInvalidPin: 'O PIN deve conter entre 4 e 8 dígitos numéricos.',
+    validationInvalidOperatorEmail: 'Introduza um e-mail institucional válido.',
+    validationMissingOperatorPassword: 'Introduza a palavra-passe da conta institucional.',
     validationMissingOperatorToken: 'Introduza o token Bearer Firebase do operador autorizado.',
     validationWebAuthnUnsupported:
       'Este navegador não suporta autenticação biométrica WebAuthn.',
@@ -176,6 +203,13 @@ export const LOGIN_TRANSLATIONS: Readonly<Record<LoginLocale, LoginTranslationDi
         'Serviço de autenticação indisponível por configuração criptográfica pendente.',
       WEBAUTHN_CONFIG_ERROR:
         'Configuração WebAuthn do servidor indisponível neste ambiente.',
+      FIREBASE_INVALID_CREDENTIALS: 'E-mail institucional ou palavra-passe incorretos.',
+      FIREBASE_USER_DISABLED: 'Esta conta institucional encontra-se desativada.',
+      FIREBASE_TOO_MANY_REQUESTS:
+        'Demasiadas tentativas seguidas. Aguarde antes de tentar novamente.',
+      FIREBASE_MFA_REQUIRED:
+        'Esta conta exige segundo fator MFA ativo para conclusão da sessão.',
+      FIREBASE_NETWORK_ERROR: 'Falha de rede ao contactar o serviço de autenticação.',
       fallbackCodePrefix: 'Falha de autenticação',
       fallbackGeneric: 'Não foi possível concluir a autenticação.',
     },
@@ -227,17 +261,28 @@ export const LOGIN_TRANSLATIONS: Readonly<Record<LoginLocale, LoginTranslationDi
     dividerOr: 'Or',
     biometricIdle: 'Biometric Authentication',
     biometricLoading: 'Validating biometrics...',
+    operatorEmailLabel: 'Institutional Email',
+    operatorEmailPlaceholder: 'operator@mjdh.gov.ao',
+    operatorPasswordLabel: 'Password',
+    operatorPasswordPlaceholder: 'Enter your password',
+    showOperatorPasswordAria: 'Show password',
+    hideOperatorPasswordAria: 'Hide password',
+    operatorManualToggleShow: 'Use manual RS256 token',
+    operatorManualToggleHide: 'Hide manual RS256 token',
     operatorTokenLabel: 'Institutional Token (Firebase RS256)',
     operatorTokenPlaceholder: 'Paste authorized Bearer token',
     showOperatorTokenAria: 'Show institutional token',
     hideOperatorTokenAria: 'Hide institutional token',
-    operatorSubmitIdle: 'Start Operator Session',
+    operatorSubmitIdle: 'Sign In as Operator',
     operatorSubmitLoading: 'Validating credential...',
+    operatorManualSubmitIdle: 'Start Session with Manual Token',
     sessionVerifiedBadge: 'Server-verified session',
     validationMissingIdentifier: 'Enter your BI, NIF, or Passport number.',
     validationMissingBiometricIdentifier:
       'Enter your BI, NIF, or Passport number first to start biometric authentication.',
     validationInvalidPin: 'PIN must contain 4 to 8 numeric digits.',
+    validationInvalidOperatorEmail: 'Enter a valid institutional email address.',
+    validationMissingOperatorPassword: 'Enter the password for the institutional account.',
     validationMissingOperatorToken:
       'Enter the authorized operator Firebase Bearer token.',
     validationWebAuthnUnsupported:
@@ -281,6 +326,13 @@ export const LOGIN_TRANSLATIONS: Readonly<Record<LoginLocale, LoginTranslationDi
         'Authentication service unavailable due to pending cryptographic configuration.',
       WEBAUTHN_CONFIG_ERROR:
         'Server WebAuthn configuration is unavailable in this environment.',
+      FIREBASE_INVALID_CREDENTIALS: 'Incorrect institutional email or password.',
+      FIREBASE_USER_DISABLED: 'This institutional account has been disabled.',
+      FIREBASE_TOO_MANY_REQUESTS:
+        'Too many attempts in a short window. Wait before retrying.',
+      FIREBASE_MFA_REQUIRED:
+        'Multi-factor authentication (MFA) completion is required for this account.',
+      FIREBASE_NETWORK_ERROR: 'Network error while reaching the authentication service.',
       fallbackCodePrefix: 'Authentication failed',
       fallbackGeneric: 'Unable to complete authentication.',
     },
@@ -332,17 +384,28 @@ export const LOGIN_TRANSLATIONS: Readonly<Record<LoginLocale, LoginTranslationDi
     dividerOr: 'Ou',
     biometricIdle: 'Authentification Biométrique',
     biometricLoading: 'Validation biométrique...',
+    operatorEmailLabel: 'E-mail Institutionnel',
+    operatorEmailPlaceholder: 'operateur@mjdh.gov.ao',
+    operatorPasswordLabel: 'Mot de passe',
+    operatorPasswordPlaceholder: 'Saisissez le mot de passe',
+    showOperatorPasswordAria: 'Afficher le mot de passe',
+    hideOperatorPasswordAria: 'Masquer le mot de passe',
+    operatorManualToggleShow: 'Utiliser un jeton RS256 manuel',
+    operatorManualToggleHide: 'Masquer le jeton RS256 manuel',
     operatorTokenLabel: 'Jeton Institutionnel (Firebase RS256)',
     operatorTokenPlaceholder: 'Collez le jeton Bearer autorisé',
     showOperatorTokenAria: 'Afficher le jeton institutionnel',
     hideOperatorTokenAria: 'Masquer le jeton institutionnel',
-    operatorSubmitIdle: 'Ouvrir Session Opérateur',
+    operatorSubmitIdle: 'Connexion Opérateur',
     operatorSubmitLoading: 'Validation du jeton...',
+    operatorManualSubmitIdle: 'Ouvrir Session avec Jeton Manuel',
     sessionVerifiedBadge: 'Session vérifiée par le serveur',
     validationMissingIdentifier: 'Saisissez votre numéro de BI, NIF ou passeport.',
     validationMissingBiometricIdentifier:
       "Indiquez d'abord votre BI, NIF ou passeport pour lancer la biométrie.",
     validationInvalidPin: 'Le code PIN doit comporter entre 4 et 8 chiffres.',
+    validationInvalidOperatorEmail: 'Saisissez une adresse e-mail institutionnelle valide.',
+    validationMissingOperatorPassword: 'Saisissez le mot de passe du compte institutionnel.',
     validationMissingOperatorToken:
       "Saisissez le jeton Bearer Firebase de l'opérateur autorisé.",
     validationWebAuthnUnsupported:
@@ -388,6 +451,13 @@ export const LOGIN_TRANSLATIONS: Readonly<Record<LoginLocale, LoginTranslationDi
         "Service d'authentification indisponible en raison d'une configuration cryptographique manquante.",
       WEBAUTHN_CONFIG_ERROR:
         'Configuration WebAuthn du serveur indisponible dans cet environnement.',
+      FIREBASE_INVALID_CREDENTIALS: 'E-mail institutionnel ou mot de passe incorrect.',
+      FIREBASE_USER_DISABLED: 'Ce compte institutionnel est désactivé.',
+      FIREBASE_TOO_MANY_REQUESTS:
+        'Trop de tentatives consécutives. Patientez avant de réessayer.',
+      FIREBASE_MFA_REQUIRED:
+        'Une validation multifacteur (MFA) est requise pour ce compte.',
+      FIREBASE_NETWORK_ERROR: "Erreur réseau lors de l'accès au service d'authentification.",
       fallbackCodePrefix: "Échec d'authentification",
       fallbackGeneric: "Impossible de finaliser l'authentification.",
     },
